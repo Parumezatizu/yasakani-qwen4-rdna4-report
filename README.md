@@ -1,4 +1,4 @@
-# YASAKANI Qwen4-35B-A3B on AMD RDNA4 (gfx1200) — 移植・最適化・敗北の記録
+# YASAKANI Qwen4-35B-A3B on AMD RDNA4 (gfx1200) — 移植・最適化(失敗)記録
 
 **目的**: AMD Radeon RX 9060 XT 16GB (RDNA4 / gfx1200) という、NVIDIA 前提で書かれた推論エンジンにとって
 最も厳しい環境の一つで、YASAKANI の Qwen4-35B-A3B エンジンを実用速度で動かし、
