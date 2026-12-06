@@ -1,0 +1,44 @@
+From ef8dcc31b44c63da6bf78911e8fd9e41980997bf Mon Sep 17 00:00:00 2001
+From: YASAKANI RDNA4 Dev <dev@yasakani-rdna4.local>
+Date: Sun, 6 Dec 2026 14:17:23 +0900
+Subject: [PATCH 59/61] docs: trunk40 GGUF lacks the PLE tensor
+ (per_layer_token_embd) so llama.cpp needs the engram file too; next try the
+ complete UD-Q4_K_XL split set
+
+---
+ WORKLOG.md | 25 +++++++++++++++++++++++++
+ 1 file changed, 25 insertions(+)
+
+diff --git a/WORKLOG.md b/WORKLOG.md
+index e49f8fa..87cedaa 100644
+--- a/WORKLOG.md
++++ b/WORKLOG.md
+@@ -1782,3 +1782,28 @@ mode=dflash2  draft_n=1736  draft_n_accepted=3  decode=0.91 tok/s
+ ### 次ラウンド
+ 正しいパス `C:\AI\qwen4\strata\qwen4-35b-a3b-iq3xxs-trunk40.gguf` で llama-server (ROCm) を起動し、
+ 同一の DSH 風リクエストで prefill/decode/wall を測定して Strata・YASAKANI と3者比較する。
++
++### 48.1 llama.cpp ROCm での trunk40 読み込み結果
++正しいパス `C:\AI\qwen4\strata\qwen4-35b-a3b-iq3xxs-trunk40.gguf` で起動:
++```
++E llama_model_load: error loading model: check_tensor_dims: tensor 'per_layer_token_embd.weight' not found
++```
++- **trunk40 GGUF は PLE（per-layer token embedding = engram テーブル）を含まない。**
++  Qwen4 は PLE が必須のアーキテクチャなので、trunk40 単体ではロードできない。
++- `engram-IQ4_NL.gguf` 側は「illegal split file idx: 1 / 最初の分割で読め」と言われたため、
++  両者は**論理的な分割セット**として扱う必要がある（命名規則か llama.cpp の専用オプションが必要）。
++- llama.cpp 側で Qwen4 の engram をどう与えるか（別ファイル指定の有無、分割命名規則）は未調査。
++
++### 現時点の3者状況
++| 実装 | prefill(長) | prefill(短) | decode | 状態 |
++|---|---|---|---|---|
++| YASAKANI | **365〜378** | 81.6 | 37.1 | 動作・品質正常 |
++| Strata | 132 | **119.4** | **67.8** | 本番稼働中 |
++| llama.cpp ROCm | — | — | — | **モデル読み込みで未解決**（PLE 必須） |
++
++### 次ラウンド
++1. llama.cpp が Qwen4 の engram/PLE をどう読む仕様かを確認
++   （`--model-draft` 的な別ファイル指定、または分割命名の正規化）。
++2. それが難しければ trunk40 を使わず、`UD-Q4_K_XL` 等の完全な分割セット（00001+00002 が揃っている）で試す。
++   → `C:\AI\qwen4\lmstudio-pack\Qwen4-35B-A3B-GGUF\` に 00001/00002 が揃っている。
++3. 起動できたら DSH 風条件で3者比較。

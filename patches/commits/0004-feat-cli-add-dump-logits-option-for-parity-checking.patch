@@ -1,0 +1,54 @@
+From 4b17eccce20493636fc94f444c0279b400950c40 Mon Sep 17 00:00:00 2001
+From: YASAKANI RDNA4 Dev <dev@yasakani-rdna4.local>
+Date: Sun, 6 Dec 2026 09:14:02 +0900
+Subject: [PATCH 04/61] feat(cli): add --dump-logits option for parity checking
+
+Dumps first 64 logits after generation smoke test to a text file.
+Useful for comparing AMD vs NVIDIA output correctness.
+---
+ src/qwen4/qwen4_cli.cpp | 18 +++++++++++++++++-
+ 1 file changed, 17 insertions(+), 1 deletion(-)
+
+diff --git a/src/qwen4/qwen4_cli.cpp b/src/qwen4/qwen4_cli.cpp
+index 4f2bf8f..22953de 100644
+--- a/src/qwen4/qwen4_cli.cpp
++++ b/src/qwen4/qwen4_cli.cpp
+@@ -17,7 +17,7 @@ using namespace yskn_q4;
+ int main(int argc, char** argv) {
+   std::setvbuf(stdout, nullptr, _IONBF, 0);
+   std::setvbuf(stderr, nullptr, _IONBF, 0);
+-  std::string model_path, ple_path, ref_json, dflash2_path, dflash_prompt_json;
++  std::string model_path, ple_path, ref_json, dflash2_path, dflash_prompt_json, dump_logits_path;
+   int max_ctx = 32768;
+   bool use_rotg4 = true;
+   bool use_graph = true;
+@@ -47,6 +47,7 @@ int main(int argc, char** argv) {
+     else if (a == "--bench" && i + 1 < argc) bench_steps = std::stoi(argv[++i]);
+     else if (a == "--bench-prompt" && i + 1 < argc) bench_prompt = std::stoi(argv[++i]);
+     else if (a == "--gen" && i + 1 < argc) do_gen = std::stoi(argv[++i]);
++    else if (a == "--dump-logits" && i + 1 < argc) dump_logits_path = argv[++i];
+   }
+   if (model_path.empty() || ple_path.empty()) {
+     std::fprintf(stderr, "Usage: qwen4_cli --model <file.yq4> --ple <file.ple8|.ple4> [--dflash2 <file.yskn>] [--max-ctx 32768] [--kv-bf16|--kv-rotg4] [--verify-ref ref_dump.json] [--bench 128] [--bench-prompt 512]\n");
+@@ -260,6 +261,21 @@ int main(int argc, char** argv) {
+         std::printf("  gen[%d]=%d\n", i, tok);
+         if (tok <= 0) break;
+       }
++      // Dump logits for parity checking (optional).
++      if (!dump_logits_path.empty()) {
++        std::vector<float> logits;
++        eng.get_logits(logits);
++        std::printf("  logits size=%zu\n", logits.size());
++        // Write first 64 logits as a simple text file for quick inspection.
++        FILE* f = std::fopen(dump_logits_path.c_str(), "w");
++        if (f) {
++          for (size_t j = 0; j < std::min<size_t>(logits.size(), 64); ++j) {
++            std::fprintf(f, "%zu %.6f\n", j, logits[j]);
++          }
++          std::fclose(f);
++          std::printf("  dumped first %zu logits to %s\n", std::min<size_t>(logits.size(), 64), dump_logits_path.c_str());
++        }
++      }
+     } else if (do_profile || do_profile_m8) {
+       eng.reset();
+       std::vector<int32_t> prompt(bench_prompt, 1000);

@@ -1,0 +1,226 @@
+// Software MMA implementations for AMD HIP (gfx1200 / RDNA4).
+// Replaces NVIDIA mma.sync.aligned PTX with correct software emulation.
+// Fragment layouts verified against NVIDIA PTX ISA v9.4:
+//   - m16n8k32 s8: https://ptx.poole.ai/docs/09-instruction-set/16-warp-level-mma/mma/mma-fragments/m16n8k32
+//   - m16n8k16 f16/bf16: https://ptx.poole.ai/docs/09-instruction-set/16-warp-level-mma/mma/mma-fragments/m16n8k16-fp
+#pragma once
+
+#include <cstdint>
+#include "cuda_fp16.h"
+#include "cuda_bf16.h"
+
+#if defined(__HIP_PLATFORM_AMD__)
+
+// ============================================================================
+// mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32  (integer MMA)
+// ============================================================================
+// A: 16x32 s8, each lane holds a0..a3 (4 x b32, each = 4 s8)
+//   groupID = lane >> 2, threadID_in_group = lane & 3
+//   row = groupID           for ai where 0<=i<4 || 8<=i<12
+//         groupID + 8       otherwise
+//   col = (tig*4) + (i&3)   for ai where i < 8
+//         (tig*4) + (i&3) + 16  for ai where i >= 8
+// B: 32x8 s8, each lane holds b0,b1 (2 x b32, each = 4 s8)
+//   row = (tig*4) + (i&3)       for bi where i < 4
+//         (tig*4) + (i&3) + 16  for bi where i >= 4
+//   col = groupID
+// D: 16x8 s32, each lane holds d0..d3
+//   row = groupID       for ci where i < 2
+//         groupID + 8   for ci where i >= 2
+//   col = (tig*2) + (i&1)
+//
+// D[r][c] = sum_k A[r][k] * B[k][c]
+// Each lane computes its own d0..d3 by gathering the needed A and B elements
+// from other lanes via __shfl_sync.
+__device__ __forceinline__ void sw_mma_m16n8k32_s8(int* d, const unsigned* a, uint2 b) {
+  const int lane = threadIdx.x & 31;
+  const int g = lane >> 2;   // groupID 0..7
+  const int t = lane & 3;    // threadID_in_group 0..3
+
+  // Pre-extract A bytes into a local array (matches the proven inline version in q4_moe_lnord.cu).
+  int av[16];
+  av[0]  = (int)(int8_t)(a[0] >>  0); av[1]  = (int)(int8_t)(a[0] >>  8);
+  av[2]  = (int)(int8_t)(a[0] >> 16); av[3]  = (int)(int8_t)(a[0] >> 24);
+  av[4]  = (int)(int8_t)(a[1] >>  0); av[5]  = (int)(int8_t)(a[1] >>  8);
+  av[6]  = (int)(int8_t)(a[1] >> 16); av[7]  = (int)(int8_t)(a[1] >> 24);
+  av[8]  = (int)(int8_t)(a[2] >>  0); av[9]  = (int)(int8_t)(a[2] >>  8);
+  av[10] = (int)(int8_t)(a[2] >> 16); av[11] = (int)(int8_t)(a[2] >> 24);
+  av[12] = (int)(int8_t)(a[3] >>  0); av[13] = (int)(int8_t)(a[3] >>  8);
+  av[14] = (int)(int8_t)(a[3] >> 16); av[15] = (int)(int8_t)(a[3] >> 24);
+
+  int acc0 = 0, acc1 = 0, acc2 = 0, acc3 = 0;
+  #pragma unroll
+  for (int k = 0; k < 32; ++k) {
+    const int klo = k & 15;
+    const int khi = k >> 4;
+    const int a_byte = klo & 3;
+    const int a_reg_g   = khi ? 2 : 0;
+    const int a_reg_g8  = khi ? 3 : 1;
+    const int a_val_g   = av[a_reg_g * 4 + a_byte];
+    const int a_val_g8  = av[a_reg_g8 * 4 + a_byte];
+    const int b_lane0 = (2*t)     << 2;
+    const int b_lane1 = (2*t + 1) << 2;
+    const int bsrc0 = b_lane0 + (klo >> 2);
+    const int bsrc1 = b_lane1 + (klo >> 2);
+    const unsigned bx0 = __shfl_sync(0xffffffffu, b.x, bsrc0 & 31);
+    const unsigned by0 = __shfl_sync(0xffffffffu, b.y, bsrc0 & 31);
+    const unsigned bx1 = __shfl_sync(0xffffffffu, b.x, bsrc1 & 31);
+    const unsigned by1 = __shfl_sync(0xffffffffu, b.y, bsrc1 & 31);
+    const unsigned bsel0 = khi ? by0 : bx0;
+    const unsigned bsel1 = khi ? by1 : bx1;
+    const int b_val_0 = (int)(int8_t)(bsel0 >> (8 * a_byte));
+    const int b_val_1 = (int)(int8_t)(bsel1 >> (8 * a_byte));
+    acc0 += a_val_g  * b_val_0;
+    acc1 += a_val_g  * b_val_1;
+    acc2 += a_val_g8 * b_val_0;
+    acc3 += a_val_g8 * b_val_1;
+  }
+  d[0] += acc0;
+  d[1] += acc1;
+  d[2] += acc2;
+  d[3] += acc3;
+}
+
+// ============================================================================
+// mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32  (half-precision MMA)
+// ============================================================================
+// A: 16x16 f16, each lane holds a0..a3 (4 x f16x2, each = 2 f16)
+//   groupID = lane >> 2, threadID_in_group = lane & 3
+//   row = groupID       for ai where 0<=i<2 || 4<=i<6
+//         groupID + 8   otherwise
+//   col = (tig*2) + (i&1)     for ai where i < 4
+//         (tig*2) + (i&1) + 8 for ai where i >= 4
+// B: 16x8 f16, each lane holds b0,b1 (2 x f16x2, each = 2 f16)
+//   row = (tig*2) + (i&1)     for bi where i < 2
+//         (tig*2) + (i&1) + 8 for bi where i >= 2
+//   col = groupID
+// D: 16x8 f32, each lane holds d0..d3
+//   row = groupID       for ci where i < 2
+//         groupID + 8   for ci where i >= 2
+//   col = (tig*2) + (i&1)
+__device__ __forceinline__ void sw_mma_m16n8k16_f16(
+    float& d0, float& d1, float& d2, float& d3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1) {
+  const int lane = threadIdx.x & 31;
+  const int g = lane >> 2;
+  const int t = lane & 3;
+
+  // d0 = D[g][2t]     = sum_k A[g][k] * B[k][2t]
+  // d1 = D[g][2t+1]   = sum_k A[g][k] * B[k][2t+1]
+  // d2 = D[g+8][2t]   = sum_k A[g+8][k] * B[k][2t]
+  // d3 = D[g+8][2t+1] = sum_k A[g+8][k] * B[k][2t+1]
+  float acc0=0.f, acc1=0.f, acc2=0.f, acc3=0.f;
+
+  #pragma unroll 1
+  for (int k = 0; k < 16; ++k) {
+    const int klo = k & 7;        // position within 8-wide half
+    const int khi = k >> 3;       // 0 for k<8, 1 for k>=8
+
+    // A[g][k]: from lane (g*4 + (klo>>1)), register a0 (khi=0) or a2 (khi=1), half klo&1.
+    const int a_src = (g << 2) + (klo >> 1);
+    // A[g+8][k]: from same lane, register a1 (khi=0) or a3 (khi=1).
+    // We need to shuffle the correct u32 from a_src and extract the right half.
+    const unsigned a_reg_g  = khi ? a2 : a0;
+    const unsigned a_reg_g8 = khi ? a3 : a1;
+    // Broadcast from a_src: but a_reg_g is already in this lane's registers only if a_src==lane.
+    // Actually each lane has its own a0..a3. We need A[g][k] which may be in another lane.
+    // A[g][klo..klo+1] is in lane (g*4 + (klo>>1)) as the low/high half of a0 or a2.
+    // So we shuffle a0/a2 from that lane.
+    const unsigned sh_a0 = __shfl_sync(0xffffffffu, a0, a_src & 31);
+    const unsigned sh_a2 = __shfl_sync(0xffffffffu, a2, a_src & 31);
+    const unsigned sh_a1 = __shfl_sync(0xffffffffu, a1, a_src & 31);
+    const unsigned sh_a3 = __shfl_sync(0xffffffffu, a3, a_src & 31);
+    const unsigned a_sel_g  = khi ? sh_a2 : sh_a0;
+    const unsigned a_sel_g8 = khi ? sh_a3 : sh_a1;
+    const int a_half = klo & 1;
+    __half2 ahg  = *reinterpret_cast<const __half2*>(&a_sel_g);
+    __half2 ahg8 = *reinterpret_cast<const __half2*>(&a_sel_g8);
+    float a_val_g  = __half2float(a_half ? __high2half(ahg)  : __low2half(ahg));
+    float a_val_g8 = __half2float(a_half ? __high2half(ahg8) : __low2half(ahg8));
+
+    // B[k][2t]: from lane ((2t)*4 + (klo>>1)), register b0 (khi=0) or b1 (khi=1), half klo&1.
+    // B[k][2t+1]: from lane ((2t+1)*4 + (klo>>1)), same.
+    const int b_lane0 = ((2*t) << 2) + (klo >> 1);
+    const int b_lane1 = ((2*t+1) << 2) + (klo >> 1);
+    const unsigned sh_b0_0 = __shfl_sync(0xffffffffu, b0, b_lane0 & 31);
+    const unsigned sh_b1_0 = __shfl_sync(0xffffffffu, b1, b_lane0 & 31);
+    const unsigned sh_b0_1 = __shfl_sync(0xffffffffu, b0, b_lane1 & 31);
+    const unsigned sh_b1_1 = __shfl_sync(0xffffffffu, b1, b_lane1 & 31);
+    const unsigned b_sel0 = khi ? sh_b1_0 : sh_b0_0;
+    const unsigned b_sel1 = khi ? sh_b1_1 : sh_b0_1;
+    __half2 bh0 = *reinterpret_cast<const __half2*>(&b_sel0);
+    __half2 bh1 = *reinterpret_cast<const __half2*>(&b_sel1);
+    float b_val_0 = __half2float(a_half ? __high2half(bh0) : __low2half(bh0));
+    float b_val_1 = __half2float(a_half ? __high2half(bh1) : __low2half(bh1));
+
+    acc0 += a_val_g  * b_val_0;
+    acc1 += a_val_g  * b_val_1;
+    acc2 += a_val_g8 * b_val_0;
+    acc3 += a_val_g8 * b_val_1;
+  }
+
+  d0 += acc0;
+  d1 += acc1;
+  d2 += acc2;
+  d3 += acc3;
+}
+
+// ============================================================================
+// mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32  (bfloat16 MMA)
+// ============================================================================
+// Same fragment layout as f16, but with bf16 elements.
+__device__ __forceinline__ void sw_mma_m16n8k16_bf16(
+    float& d0, float& d1, float& d2, float& d3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1) {
+  const int lane = threadIdx.x & 31;
+  const int g = lane >> 2;
+  const int t = lane & 3;
+
+  float acc0=0.f, acc1=0.f, acc2=0.f, acc3=0.f;
+
+  #pragma unroll 1
+  for (int k = 0; k < 16; ++k) {
+    const int klo = k & 7;
+    const int khi = k >> 3;
+    const int a_src = (g << 2) + (klo >> 1);
+
+    const unsigned sh_a0 = __shfl_sync(0xffffffffu, a0, a_src & 31);
+    const unsigned sh_a2 = __shfl_sync(0xffffffffu, a2, a_src & 31);
+    const unsigned sh_a1 = __shfl_sync(0xffffffffu, a1, a_src & 31);
+    const unsigned sh_a3 = __shfl_sync(0xffffffffu, a3, a_src & 31);
+    const unsigned a_sel_g  = khi ? sh_a2 : sh_a0;
+    const unsigned a_sel_g8 = khi ? sh_a3 : sh_a1;
+    const int a_half = klo & 1;
+    __nv_bfloat162 ahg  = *reinterpret_cast<const __nv_bfloat162*>(&a_sel_g);
+    __nv_bfloat162 ahg8 = *reinterpret_cast<const __nv_bfloat162*>(&a_sel_g8);
+    float a_val_g  = __bfloat162float(a_half ? ahg.y  : ahg.x);
+    float a_val_g8 = __bfloat162float(a_half ? ahg8.y : ahg8.x);
+
+    const int b_lane0 = ((2*t) << 2) + (klo >> 1);
+    const int b_lane1 = ((2*t+1) << 2) + (klo >> 1);
+    const unsigned sh_b0_0 = __shfl_sync(0xffffffffu, b0, b_lane0 & 31);
+    const unsigned sh_b1_0 = __shfl_sync(0xffffffffu, b1, b_lane0 & 31);
+    const unsigned sh_b0_1 = __shfl_sync(0xffffffffu, b0, b_lane1 & 31);
+    const unsigned sh_b1_1 = __shfl_sync(0xffffffffu, b1, b_lane1 & 31);
+    const unsigned b_sel0 = khi ? sh_b1_0 : sh_b0_0;
+    const unsigned b_sel1 = khi ? sh_b1_1 : sh_b0_1;
+    __nv_bfloat162 bh0 = *reinterpret_cast<const __nv_bfloat162*>(&b_sel0);
+    __nv_bfloat162 bh1 = *reinterpret_cast<const __nv_bfloat162*>(&b_sel1);
+    float b_val_0 = __bfloat162float(a_half ? bh0.y : bh0.x);
+    float b_val_1 = __bfloat162float(a_half ? bh1.y : bh1.x);
+
+    acc0 += a_val_g  * b_val_0;
+    acc1 += a_val_g  * b_val_1;
+    acc2 += a_val_g8 * b_val_0;
+    acc3 += a_val_g8 * b_val_1;
+  }
+
+  d0 += acc0;
+  d1 += acc1;
+  d2 += acc2;
+  d3 += acc3;
+}
+
+#endif // __HIP_PLATFORM_AMD__

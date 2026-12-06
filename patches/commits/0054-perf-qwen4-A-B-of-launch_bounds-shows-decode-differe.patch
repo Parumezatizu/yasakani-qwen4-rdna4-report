@@ -1,0 +1,68 @@
+From ce71e1f4c5bda66b427b3cf6a1d793151f0dd9ea Mon Sep 17 00:00:00 2001
+From: YASAKANI RDNA4 Dev <dev@yasakani-rdna4.local>
+Date: Sun, 6 Dec 2026 13:59:58 +0900
+Subject: [PATCH 54/61] perf(qwen4): A/B of launch_bounds shows decode
+ differences within noise (34.0 vs 35.7); prefill holds 2.8-2.9x over Strata,
+ decode remains 1.7-1.9x behind
+
+---
+ WORKLOG.md                | 26 ++++++++++++++++++++++++++
+ src/qwen4/q4_moe_lnord.cu |  4 ++--
+ 2 files changed, 28 insertions(+), 2 deletions(-)
+
+diff --git a/WORKLOG.md b/WORKLOG.md
+index 5779aca..ef48bb3 100644
+--- a/WORKLOG.md
++++ b/WORKLOG.md
+@@ -1659,3 +1659,29 @@ decode が未達指標である以上、prefill の +6% と引き換えにする
+ |---|---|---|---|
+ | prefill | **377.6** | 132 | **2.86倍（達成）** |
+ | decode | 35.7 | 64.1 | 0.56倍（未達） |
++
++## 44. launch_bounds の A/B（decode）— 差はノイズ範囲
++
++| 構成 | decode 中央値 | prefill 中央値 |
++|---|---|---|
++| HC(256,3)/(128,6) + m1(256,4) | **35.72** | 377.6 |
++| HC(256,3)/(128,6) + m1(256,3) | 34.00 | 369.4（r3 で 426 の外れ値） |
++| 第10節の基準（変更なし） | 37.6 | 355.5 |
++
++- m1(256,4) の方が decode はわずかに良い（35.72 vs 34.00）が、**ビルド間のばらつき（±3.5 tok/s）と同程度**。
++- **第10節の 37.6 には届いていない。** どの launch_bounds 組み合わせが最良かは、
++  この精度では判別できない。
++- prefill は 355〜426 とばらつくが中央値は 370 前後で、Strata 132 に対して 2.8 倍を維持。
++
++### 結論（現時点）
++- **prefill: 達成**（370〜378 tok/s vs Strata 132 → 2.8〜2.9倍）
++- **decode: 未達**（34〜38 tok/s vs Strata 64.1 → 1.7〜1.9倍差）
++- launch_bounds のマイクロ調整では decode の差は詰まらない（ノイズと同程度）。
++
++### 残る本質的な打ち手（decode）
++1. **カーネル間ギャップ 23%**（250 launches/token、Graph 不可）
++2. **moe 30% / gdn.qkvz 14% / HC_pre 12%** — いずれも LNORD LUT 律速
++3. LUT 参照自体の削減（32bit LUT 化、バンク衝突対策）＝カーネル再設計
++4. LM head 6.9%（0.5GB/token を読むため帯域限界）
++
++launch_bounds のようなパラメータ調整の段階は終わり、**カーネル内部の再設計**が必要な領域に入っている。
+diff --git a/src/qwen4/q4_moe_lnord.cu b/src/qwen4/q4_moe_lnord.cu
+index 88a3687..3cc2485 100644
+--- a/src/qwen4/q4_moe_lnord.cu
++++ b/src/qwen4/q4_moe_lnord.cu
+@@ -1405,7 +1405,7 @@ __device__ __forceinline__ void lno_tile_m1_body(
+ // ---- Single-Wave Split-K=2 M=1 Fused-9 W13 (128 routed CTAs + 16 shared CTAs = 144 CTAs <= 170 SMs!) ----
+ //   Block = 256 thr (8 warps = 4 tiles x 2 K-splits): 2x LUT load, 2x warps/SM, 2x shorter serial K loop!
+ template <int K_MOE, int K_SH, bool UsePDL, bool UseDp4a = false>
+-__global__ void __launch_bounds__(256, 4)
++__global__ void __launch_bounds__(256, 3)
+ k_q4_moe_lnord_w13_m1_1w(
+     const uint4* __restrict__ w13_lno, const uint16_t* __restrict__ w13_lut8, int lut_stride,
+     const float* __restrict__ w13_tau,
+@@ -1549,7 +1549,7 @@ k_q4_moe_lnord_swiglu_rot_m1(
+ // ---- Single-Wave M=1 Fused-9 W2 (128 routed CTAs + 16 shared CTAs = 144 CTAs <= 170 SMs!) ----
+ //   Block = 256 thr (8 warps = 128 rows/CTA -> 16 CTAs/expert). Preloads LUT + eid + W2 BEFORE PDL wait!
+ template <int K_MOE, int K_SH, bool UsePDL, bool UseDp4a = false>
+-__global__ void __launch_bounds__(256, 4)
++__global__ void __launch_bounds__(256, 3)
+ k_q4_moe_lnord_w2_m1_1w(
+     const uint4* __restrict__ w2_lno, const uint16_t* __restrict__ w2_lut8, int lut_stride,
+     const float* __restrict__ w2_tau,

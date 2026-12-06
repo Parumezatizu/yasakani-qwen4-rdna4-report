@@ -1,0 +1,58 @@
+From e2fc5e55c7418cda51ce53a2cb1fae9e484db071 Mon Sep 17 00:00:00 2001
+From: YASAKANI RDNA4 Dev <dev@yasakani-rdna4.local>
+Date: Sun, 6 Dec 2026 12:44:21 +0900
+Subject: [PATCH 34/61] docs: Strata target measured (prefill 1055, decode 49.6
+ tok/s); config tuning plateaus at 356 tok/s, LNORD dequant is the bottleneck
+
+---
+ WORKLOG.md | 40 ++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 40 insertions(+)
+
+diff --git a/WORKLOG.md b/WORKLOG.md
+index ce3f5ac..27e6d90 100644
+--- a/WORKLOG.md
++++ b/WORKLOG.md
+@@ -1021,3 +1021,43 @@ Let me be accurate and concise. ... 1. A transformer is a neural network archite
+    VRAM 余力が増え長文脈にも有利）
+ 3. `mma_s8s8_wmma` の D 変換コスト削減（現在 1 MMA あたり約32シャッフル）
+ 4. `launch_q4_gdn_prefill_chunk64` の起動設定不具合の修復
++
++## 26. 同条件での Strata 実測（目標値の確定）と設定最適化の打ち止め
++
++### Strata の実力（同一API・同一プロンプト系統・1373トークン）
++```
++STRATA usage:   prompt_tokens 1373, completion_tokens 32
++STRATA timings: prompt_per_second 1055.3, predicted_per_second 49.6
++                draft_n 0, draft_n_accepted 0   ← 投機なしでこの速度
++```
++→ **目標値: prefill 1055 tok/s / decode 49.6 tok/s**
++（YASAKANI は 356 / 37.9 なので、prefill 3.0倍・decode 1.3倍が必要）
++
++### 設定レベルの最適化は 356 tok/s で打ち止め（全試行の結果）
++| 試行 | prefill | 判定 |
++|---|---|---|
++| **HCPREPF=0（既定・最良）** | **356.26 tok/s** | 採用 |
++| T≥16 全ON（MMA修正後） | 44.80 | 悪化（bf16ソフトMMA） |
++| `kTmax=2048`（1チャンク化） | 307.53 | 悪化（decode も 16.55 に低下）→ 512 へ戻した |
++| `PF_CAP=32`（融合MoE） | 20.90 | 大幅悪化 |
++| `PF_CAP=8` | 7.85 | さらに悪化 |
++| `LN16=0`（Tタイル8） | 267.05 | 悪化 |
++| `GDN64=1` | 起動失敗 | 不具合未修復 |
++
++### 分析
++- 実効 1〜2 TFLOPS、実効メモリ帯域 約12 GB/s（GPU の 300〜400 GB/s から大きく乖離）。
++- 計算量・データ量のどちらでも説明できず、**LNORD のデコード（6/8bit アンパック + LUT）が
++  律速**と推定。MoE 37% + GDN qkvz 19% + その他 LNORD GEMM が該当。
++- decode も 37.9 tok/s × 約2GB/token ≈ 76 GB/s で、帯域律速ではなく**カーネル効率の問題**。
++
++### Strata との構造的な違い
++Strata は `hip_unsloth_wmma.cu` に「量子化重みを直接 LDS へデコードしながら Wave32 WMMA で
++GEMM する融合カーネル」を Q4_K/Q5_K/Q6_K/Q8_0/IQ4_XS/NVFP4 向けに実装している（本セッションで
++ソースを確認済み）。YASAKANI の LNORD 経路は LUT ベースで、この種の融合最適化がされていない。
++
++### 結論と次の一手
++- **prefill 3倍は設定変更では不可能。LNORD デコード経路のカーネル実装を書き換える必要がある**
++  （融合デコード + WMMA、または LUT のベクトル化）。
++- decode 1.3倍は現実的。**DFlash2 の修復**（現在 受理率0%）が最短。
++- 次候補: (a) DFlash2 修復, (b) `k_lnord_dense_tc_prefill` / `k_q4_moe_lnord_prefill_w13` の
++  デコード内側ループのベクトル化, (c) 12GB speed-light v2 モデル（デコード対象が約26%減）。

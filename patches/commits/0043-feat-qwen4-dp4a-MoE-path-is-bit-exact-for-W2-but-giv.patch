@@ -1,0 +1,82 @@
+From a1d7dff142f72f7a85d67adf886a3c8eb34dfcc8 Mon Sep 17 00:00:00 2001
+From: YASAKANI RDNA4 Dev <dev@yasakani-rdna4.local>
+Date: Sun, 6 Dec 2026 13:27:08 +0900
+Subject: [PATCH 43/61] feat(qwen4): dp4a MoE path is bit-exact for W2 but
+ gives no speedup - the bottleneck is the LNORD trellis LUT decode, not the
+ MMA; dp4a stays opt-in
+
+---
+ WORKLOG.md                | 34 ++++++++++++++++++++++++++++++++++
+ src/qwen4/q4_moe_lnord.cu |  8 ++++++--
+ 2 files changed, 40 insertions(+), 2 deletions(-)
+
+diff --git a/WORKLOG.md b/WORKLOG.md
+index 28ffc75..f7697c7 100644
+--- a/WORKLOG.md
++++ b/WORKLOG.md
+@@ -1328,3 +1328,37 @@ pa_g8 += __dp4a(A[1], xv.x, 0) + __dp4a(A[3], xv.y, 0);   // 行 g+8 の内積
+ - **dp4a 化で decode が 20% 速くなることは実測済み**（37.88 → 45.33 tok/s、ただし数値不一致）。
+ - 式の正しさは単体テストで保証済みなので、残るは組み込みのバグのみ。
+ - 単位テストは `src/hip/test_moe_dp4a.cu` として保存（再実行で回帰確認できる）。
++
++## 35. dp4a 化は効果なし（否定的結果）— ボトルネックは MMA ではなく LNORD の LUT デコード
++
++### 切り分け（同一条件 gen=32, prompt_q, 16GB v2）
++| 設定 | decode | MMA との一致 | 判定 |
++|---|---|---|---|
++| MMA（既定） | **29.75 tok/s** | — | 基準 |
++| W2 のみ dp4a | **29.86 tok/s** | **32/32 一致（ビット完全一致）** | 速度差なし |
++| W13 のみ dp4a | — | 不一致（`760,41163,28758,...` で崩壊） | 式は正しいが組み込みにバグ |
++| W13+W2 dp4a | 45.33 tok/s（gen48） | 不一致（反復文） | **見かけの高速化** |
++
++### 判明したこと
++- **W2 の dp4a はビット完全一致**（単体テストでも式を証明済み）。実装は正しい。
++- しかし **速度は MMA とほぼ同一（29.75 → 29.86、+0.4%）**。
++- 先に観測した「+20%（37.88 → 45.33）」は、**W13 の壊れた dp4a が反復的な出力を生み、
++  ハイブリッドルックアップ（N-gram）が当たりやすくなった**ための見かけの効果だった。
++  → **dp4a 化による高速化の仮説は棄却。**
++
++### 結論（重要な認識の修正）
++**MoE M=1 のデコードは MMA 律速ではない。** dp4a に置き換えても速度が変わらないことから、
++律速は **`lno_decode_pair_step` のトレリス・デコード（共有メモリ `s_lut` への
++1要素1回の LUT 参照）** である。
++- 1 MMA あたり 16×8×32 のうち有効なのは 16 行なので、MMA の「無駄」は元々小さかった。
++- 削っても効かない＝計算ではなくデコードが支配的。
++
++→ decode を速くするには **LUT 参照の削減・ベクトル化**（例: 4bit ずつまとめて引く、
++`v_perm` 系で複数要素を同時に引く、LUT をレジスタに載せる）が必要。
++
++### 現在の状態
++- dp4a 経路は**オプトイン**（`YSKN_Q4_MOE_DP4A_W2=1` / `_W13=1`）で残置。既定は MMA。
++- 既定の速度: prefill 356 tok/s（1K）/ decode 約30〜38 tok/s（条件により変動が大きい）。
++- **数値の再現性に関する注意**: decode の tok/s は生成内容に依存して大きく変わる
++  （反復文だとハイブリッドルックアップで速くなる）。**速度比較は必ず同一プロンプト・
++  同一生成数・同一出力で行う必要がある。** 今後は生成トークン列の一致も併記する。
+diff --git a/src/qwen4/q4_moe_lnord.cu b/src/qwen4/q4_moe_lnord.cu
+index da853cf..bedf3a7 100644
+--- a/src/qwen4/q4_moe_lnord.cu
++++ b/src/qwen4/q4_moe_lnord.cu
+@@ -2388,8 +2388,9 @@ inline void launch_lnord_w13_m1(
+     int k_w13, const Q4MoeLnordWeights& W,
+     const uint4* sh_gu_lno, const uint16_t* sh_gu_lut, const float* sh_gu_tau,
+     const uint32_t* d_eid, Q4MoeLnordWorkspace& ws, int ctas_1w, cudaStream_t s) {
++  // W13 dp4a is not bit-exact yet (W2 is), so it stays off unless explicitly requested.
+   static const bool use_dp4a = [] {
+-    const char* e = std::getenv("YSKN_Q4_MOE_DP4A");
++    const char* e = std::getenv("YSKN_Q4_MOE_DP4A_W13");
+     return (e != nullptr && e[0] != '0');
+   }();
+   switch (k_w13) {
+@@ -2426,8 +2427,11 @@ inline void launch_lnord_w2_m1(
+     int k_w2, const Q4MoeLnordWeights& W,
+     const uint4* sh_dn_lno, const uint16_t* sh_dn_lut, const float* sh_dn_tau, const float* sh_g,
+     const uint32_t* d_eid, const float* d_ew, Q4MoeLnordWorkspace& ws, int ctas_1w, cudaStream_t s) {
++  // W2 dp4a is bit-exact, but measured no faster than the MMA path (the MoE decode is bound
++  // by the LNORD trellis LUT decode, not the MMA), so it stays opt-in.
++  // Set YSKN_Q4_MOE_DP4A_W2=1 to enable it.
+   static const bool use_dp4a_w2 = [] {
+-    const char* e = std::getenv("YSKN_Q4_MOE_DP4A");
++    const char* e = std::getenv("YSKN_Q4_MOE_DP4A_W2");
+     return (e != nullptr && e[0] != '0');
+   }();
+   switch (k_w2) {

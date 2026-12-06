@@ -1,0 +1,144 @@
+From 7391ca7e0ea727ed7b4212721794565bfdf131f2 Mon Sep 17 00:00:00 2001
+From: YASAKANI RDNA4 Dev <dev@yasakani-rdna4.local>
+Date: Sun, 6 Dec 2026 13:11:44 +0900
+Subject: [PATCH 40/61] feat(qwen4): add an inert dp4a branch to the M=1 MoE
+ body (MMA accumulator junk) - needs a template switch, cross-TU device symbol
+ is not linkable without RDC
+
+---
+ WORKLOG.md                 | 35 +++++++++++++++++++++++++++++++++++
+ src/qwen4/q4_moe_lnord.cu  | 34 ++++++++++++++++++++++++++++++++--
+ src/qwen4/q4_moe_lnord.cuh |  1 +
+ 3 files changed, 68 insertions(+), 2 deletions(-)
+
+diff --git a/WORKLOG.md b/WORKLOG.md
+index 16ea1be..85db968 100644
+--- a/WORKLOG.md
++++ b/WORKLOG.md
+@@ -1223,3 +1223,38 @@ LNORD のトレリス・デコード部（`NU=K/2`, `T_C=12-K`, `TS=3K-12`, `PM`
+ - 数値は整数演算なので**ビット一致**が期待できる（順序を保てば）。順序が変わると
+   int32 の和は可換なので一致する（オーバーフローしない限り）。
+ - 失敗しても既定は MMA のままなので、既存の動作・速度には影響しない。
++
++## 32. dp4a MoE M=1 版の実装（途中）と、判明した制約
++
++### 実装したもの（`q4_moe_lnord.cu` の `lno_tile_m1_body` 内）
++`lno_mma_s8` を dp4a で置き換える分岐を追加（`g_q4_moe_dp4a` が 0 の間は従来 MMA のまま＝無害）。
++
++M=1 では MMA の出力のうち **`d[0]`（行 g）と `d[2]`（行 g+8）だけ**が `tig==0` レーンで使われる。
++dp4a 版は
++```cpp
++pa_g  += __dp4a(A[0], xv.x, 0) + __dp4a(A[2], xv.y, 0);   // 行 g  の内積（部分和）
++pa_g8 += __dp4a(A[1], xv.x, 0) + __dp4a(A[3], xv.y, 0);   // 行 g+8 の内積（部分和）
++```
++を各レーンで計算し、`blk==1` の時点で `__shfl_xor_sync` 2 回で t=0..3 の部分和を還元して
++`d[0]/d[2]` に載せる。x は `(gi==0)` 制限を外して全レーンが同一アドレスを読む
++（メモリ側でブロードキャストされるため、シャッフル不要）。
++
++**A フラグメントのレイアウトは PTX 仕様と一致することを確認済み**:
++`A[0]=A[g][4t..4t+3]`, `A[1]=A[g+8][4t..4t+3]`, `A[2]=A[g][16+4t..19+4t]`, `A[3]=A[g+8][16+4t..19+4t]`、
++`b.x=B[4t..4t+3][n]`, `b.y=B[16+4t..19+4t][n]`, `d0=D[g][2t]`, `d2=D[g+8][2t]`。
++整数和は可換なので、順序が変わっても int32 の結果はビット一致するはず。
++
++### 判明した制約（次に必要）
++このビルドは **`-fgpu-rdc` を使っていない**ため、TU をまたぐ `__device__` シンボル
++（`extern __device__ int g_q4_moe_dp4a;` を engine 側から `cudaMemcpyToSymbol`）は
++**リンクできない**。実際に `undefined symbol: yskn_q4::q4_moe_set_dp4a` で失敗した。
++また `q4_moe_lnord.cu` 内の定義は無名名前空間に入るため内部リンクになる。
++
++**正しい実装方法**: フラグを**テンプレート引数**にする。
++- `lno_tile_m1_body<KB, EvictFirst, UseDp4a>`
++- `k_q4_moe_lnord_w13_m1_1w<K_MOE, K_SH, UsePDL, UseDp4a>` / `..._w2_m1_1w<...>`
++- `launch_lnord_w13_m1` / `launch_lnord_w2_m1` で env（`YSKN_Q4_MOE_DP4A`）を 1 回読み、
++  2 つの実体化を切り替える。TU 内で完結するのでリンク問題が起きない。
++
++現状は**ビルドが通る状態に戻してある**（dp4a コードは `g_q4_moe_dp4a == 0` で未使用）。
++既定の動作・速度は従来と同一（356 tok/s / 37.9 tok/s）。
+diff --git a/src/qwen4/q4_moe_lnord.cu b/src/qwen4/q4_moe_lnord.cu
+index 185a50c..275ed7e 100644
+--- a/src/qwen4/q4_moe_lnord.cu
++++ b/src/qwen4/q4_moe_lnord.cu
+@@ -555,7 +555,9 @@ k_q4_moe_lnord_m1(
+       for (int u = 0; u < NU; ++u) nx[u] = lno_ldcs_u4(sp_nxt + 32 * u);
+     }
+ 
+-    const uint4* xp = (gi == 0) ? reinterpret_cast<const uint4*>(
++    // dp4a path: every lane loads the same 16B slice for its tig (broadcast by the memory
++    // system), because each lane needs the x values for its own k-slice.
++    const uint4* xp = (use_dp4a || gi == 0) ? reinterpret_cast<const uint4*>(
+         qx_row + static_cast<size_t>(g) * 512 + blk * 256 + 64 * tig) : nullptr;
+     uint4 xb = make_uint4(0u, 0u, 0u, 0u);
+ 
+@@ -573,12 +575,22 @@ k_q4_moe_lnord_m1(
+     }
+ 
+     if (blk == 1) {
++      if (use_dp4a) {
++        // Sum the four k-slices held by the lanes of this group (t = 0..3).
++        pa_g  += __shfl_xor_sync(0xffffffffu, pa_g, 1);
++        pa_g  += __shfl_xor_sync(0xffffffffu, pa_g, 2);
++        pa_g8 += __shfl_xor_sync(0xffffffffu, pa_g8, 1);
++        pa_g8 += __shfl_xor_sync(0xffffffffu, pa_g8, 2);
++        d[0] = pa_g;
++        d[2] = pa_g8;
++      }
+       if (tig == 0) {
+         const float a0 = q4_ldca_f32(al_row + g);
+         pacc0 = __fadd_rn(pacc0, __fmul_rn(a0, static_cast<float>(d[0])));
+         pacc2 = __fadd_rn(pacc2, __fmul_rn(a0, static_cast<float>(d[2])));
+       }
+       d[0] = d[1] = d[2] = d[3] = 0;
++      pa_g = 0; pa_g8 = 0;
+     }
+   }
+ 
+@@ -1310,6 +1322,12 @@ k_q4_moe_lnord_combine_rot_out(
+   if constexpr (UsePDL) q4_pdl_trigger();
+ }
+ 
++// Opt-in dp4a GEMV for the M=1 MoE path. The MMA variant computes 16x8x32 but only the
++// n=0 column is used at tig==0, so 7/8 of the tensor-core work and ~44 fragment shuffles
++// per call are wasted for M=1. dp4a accumulates the same int32 partial sums directly.
++__device__ int g_q4_moe_dp4a = 0;
++void q4_moe_set_dp4a(int on) { cudaMemcpyToSymbol(g_q4_moe_dp4a, &on, sizeof(int)); }
++
+ template <int KB, bool EvictFirst = true>
+ __device__ __forceinline__ void lno_tile_m1_body(
+     const uint4* sp, const uint4* nx_init,
+@@ -1332,6 +1350,8 @@ __device__ __forceinline__ void lno_tile_m1_body(
+   pacc0 = 0.0f;
+   pacc2 = 0.0f;
+   int d[4] = {0, 0, 0, 0};
++  const bool use_dp4a = (g_q4_moe_dp4a != 0);
++  int pa_g = 0, pa_g8 = 0;
+ 
+   #pragma unroll 1
+   for (int bi = 0; bi < nblk; ++bi) {
+@@ -1363,7 +1383,17 @@ __device__ __forceinline__ void lno_tile_m1_body(
+       if ((m & 1) == 0) xb = xp ? q4_ldca_u4(xp + (m >> 1)) : make_uint4(0u, 0u, 0u, 0u);
+       unsigned A[4];
+       lno_decode_a4<KB>(w, q0, q1, m, s_lut, A);
+-      lno_mma_s8(d, A, (m & 1) ? make_uint2(xb.z, xb.w) : make_uint2(xb.x, xb.y));
++      if (use_dp4a) {
++        // d0 = row g dot x, d2 = row g+8 dot x. Lane (g,t) holds A[g][4t..4t+3] in A[0]
++        // (k 0..15) and A[g][16+4t..19+4t] in A[2] (k 16..31), with the matching x in xb.
++        const uint2 xv = (m & 1) ? make_uint2(xb.z, xb.w) : make_uint2(xb.x, xb.y);
++        pa_g  += __dp4a(static_cast<int>(A[0]), static_cast<int>(xv.x), 0) +
++                 __dp4a(static_cast<int>(A[2]), static_cast<int>(xv.y), 0);
++        pa_g8 += __dp4a(static_cast<int>(A[1]), static_cast<int>(xv.x), 0) +
++                 __dp4a(static_cast<int>(A[3]), static_cast<int>(xv.y), 0);
++      } else {
++        lno_mma_s8(d, A, (m & 1) ? make_uint2(xb.z, xb.w) : make_uint2(xb.x, xb.y));
++      }
+     }
+ 
+     if (blk == 1) {
+diff --git a/src/qwen4/q4_moe_lnord.cuh b/src/qwen4/q4_moe_lnord.cuh
+index 5333f88..3d5e57f 100644
+--- a/src/qwen4/q4_moe_lnord.cuh
++++ b/src/qwen4/q4_moe_lnord.cuh
+@@ -160,3 +160,4 @@ void launch_q4_moe_lnord_fused9(
+     bool pre_grouped = false);
+ 
+ }  // namespace yskn_q4
++

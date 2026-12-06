@@ -1,0 +1,69 @@
+From 9c7bab5ba019879d41f8e73e16d40d6b9b985c69 Mon Sep 17 00:00:00 2001
+From: YASAKANI RDNA4 Dev <dev@yasakani-rdna4.local>
+Date: Sun, 6 Dec 2026 11:31:37 +0900
+Subject: [PATCH 13/61] feat(qwen4): add FINALHC_F32 diagnostic (unusable, Q8
+ HC needs quantized input); record H7 attention-contribution-loss hypothesis
+
+---
+ WORKLOG.md                 | 27 +++++++++++++++++++++++++++
+ src/qwen4/engine_qwen4.cpp | 11 ++++++++++-
+ 2 files changed, 37 insertions(+), 1 deletion(-)
+
+diff --git a/WORKLOG.md b/WORKLOG.md
+index 3a386cc..1c4daf8 100644
+--- a/WORKLOG.md
++++ b/WORKLOG.md
+@@ -451,3 +451,30 @@ N=13 の capital プロンプトも **末尾トークンは 198（"\n"）で N=1
+ - チャットテンプレートの必要性を特定（短いプロンプトは高品質に生成可能）。
+ - 残る唯一の阻害要因: **文脈長 16 以上で最終行の隠れ状態が縮小し生成が破綻**。
+   原因候補を HC の Q8 スケールレイアウトに絞り込みつつある。
++
++## 17. 最終 HC pre の Q8 降格は不可 / 注意寄与が消えている可能性
++
++### 試行
++`YSKN_Q4_FINALHC_F32=1`（最終 `run_hc_pre` に `hn_h_last=hn_qx_last=hn_xsc_last=nullptr` を渡す）を追加。
++→ **N=1 の `get_logits` で即 `unspecified launch failure`**。Q8 HC では down 重みが Q8 のため
++量子化済み活性が必須で、float 経路への降格は成立しない。この診断は使えない（スイッチは残置、既定 off）。
++
++### ここまでの事実から導ける新仮説（H7）
++N=16 で **RotG4 と BF16 の logits が完全一致**し、かつ最大 logit が系統的に小さい（約7〜8）。
++一方 N≤15 では KV 形式で値が変わる。
++→ **N=16 では最終行に対する注意機構の寄与がほぼゼロになっている**と考えると説明がつく
++（注意出力が 0 なら Hn は残差＋MLP のみになり、スケールが下がり KV 形式にも依存しない）。
++
++### 次ラウンドの検証（H7）
++1. 注意寄与の有無を直接見る: 層ごとの RMS を、**末尾トークンを固定したまま T だけ変えて**比較する
++   プロンプトを作る（例: 先頭に無意味なトークンを足して長さだけ 13→16 に増やす）。
++   L0 の RMS が T=16 でだけ小さければ、L0 の注意（GDN か QSA）が最終行を処理していない。
++2. L0 が GDN か QSA かを確認し、該当カーネルの `dim3(..., T)` グリッドで
++   `T=16` のとき最後の行が落ちないかを確認（`blockIdx.y/z` の上限、タイル 16 の端数処理）。
++3. 候補カーネル: `launch_q4_gdn_conv_l2_ab` / `launch_q4_gdn_state` /
++   `k_qsa_attn_gqa8_split_pdl` / `k_qsa_attn_combine_pdl`。
++   特に「16 行タイルで端数 1 行を落とす」タイプの off-by-one を疑う。
++
++### 進捗
++- ネイティブ RDNA4 WMMA・チャットテンプレート・トークナイザーは完了。
++- 残る唯一の阻害要因は「T≥16 で最終行の注意寄与が失われる」こと。H7 の検証が次段。
+diff --git a/src/qwen4/engine_qwen4.cpp b/src/qwen4/engine_qwen4.cpp
+index 34fd815..d700da9 100644
+--- a/src/qwen4/engine_qwen4.cpp
++++ b/src/qwen4/engine_qwen4.cpp
+@@ -1740,8 +1740,17 @@ void EngineQwen4::forward_tokens(int T, bool need_logits, std::vector<LayerCheck
+       const __half* hn_h_last = d_Hn_h_ + size_t(T - 1) * 8192;
+       const int32_t* hn_qx_last = d_Hn_qx_ + size_t(T - 1) * 2048;
+       const float* hn_xsc_last = d_Hn_xsc_ + size_t(T - 1) * 256;
++      // Diagnostic: YSKN_Q4_FINALHC_F32=1 forces the final HC pre to use the float activation
++      // instead of the Q8-quantized one, to test the pre-quantized layout.
++      static const bool finalhc_f32 = [] {
++        const char* e = std::getenv("YSKN_Q4_FINALHC_F32");
++        return (e != nullptr && e[0] != '0');
++      }();
+       run_hc_pre(final_hc_down_, nullptr, final_hc_up_,
+-                 hn_last, hn_h_last, hn_qx_last, hn_xsc_last,
++                 hn_last,
++                 finalhc_f32 ? nullptr : hn_h_last,
++                 finalhc_f32 ? nullptr : hn_qx_last,
++                 finalhc_f32 ? nullptr : hn_xsc_last,
+                  d_x_, d_x_h_, nullptr, 1, use_pdl_hc);
+       if (lm_head_.dtype == DT_NVFP4) {
+         ck(q4_lm_head_argmax_nvfp4(dt_ws_, as_nvfp4_view(lm_head_), d_x_h_, d_tok_out_, nullptr, d_logits_, use_pdl_arg, st_), "lmhead_nvfp4");

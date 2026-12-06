@@ -1,0 +1,67 @@
+From 88eecc426dcbc4112f6bc1be00e4f493d670d828 Mon Sep 17 00:00:00 2001
+From: YASAKANI RDNA4 Dev <dev@yasakani-rdna4.local>
+Date: Sun, 6 Dec 2026 13:56:15 +0900
+Subject: [PATCH 53/61] perf(qwen4): raise HC kernel occupancy - prefill 377.6
+ (+6.2%) but decode drifts down to 35.7; need an A/B of the accumulated
+ launch_bounds changes
+
+---
+ WORKLOG.md                  | 25 +++++++++++++++++++++++++
+ src/qwen4/q4_dense_turbo.cu |  4 ++--
+ 2 files changed, 27 insertions(+), 2 deletions(-)
+
+diff --git a/WORKLOG.md b/WORKLOG.md
+index fb4acd1..5779aca 100644
+--- a/WORKLOG.md
++++ b/WORKLOG.md
+@@ -1634,3 +1634,28 @@ decode が未達指標である以上、prefill の +6% と引き換えにする
+ 2. moe.w13+w2 30%（LNORD LUT 律速、dp4a 化では改善せず）
+ 3. gdn.qkvz 14% / HC_pre 12% / LM head 6.9%
+ 4. 占有度の更なる調整（UW=8 で +58% の実績あり。他カーネルも同様に確認）
++
++## 43. HC カーネルの占有度を上げた結果と、decode の累積的な後退
++
++`k_dt_hc_down_inj_2k` (256,2)→(256,3)、`k_dt_hc_up_mix_2k` (128,4)→(128,6) に変更して測定。
++
++| 設定 | prefill | decode |
++|---|---|---|
++| 第10節の基準（変更前） | 355.5 | **37.6** |
++| HC 占有度UP（今回） | **377.6（+6.2%）** | **35.7（-5.1%）** |
++
++- prefill は 377.6 に向上（3822文脈では 365 前後）。
++- **decode は 35.7 で、第10節の 37.6 を下回る。** launch_bounds の変更を重ねた結果、
++  decode が累積的に後退している可能性がある（第11節の m1 カーネル (256,3)→(256,4) など）。
++
++### 次の作業（A/B で切り分け）
++1. `k_q4_moe_lnord_w13_m1_1w` / `_w2_m1_1w` を (256,4) → (256,3) に戻して decode を再測定。
++2. HC の占有度変更も個別に戻して A/B。
++3. どの変更が decode に効いている/害しているかを1つずつ確定させる。
++   （現在は複数の launch_bounds 変更が混在しており、どれが decode に寄与したか不明）
++
++### 現状の数値
++| 指標 | YASAKANI | Strata | 判定 |
++|---|---|---|---|
++| prefill | **377.6** | 132 | **2.86倍（達成）** |
++| decode | 35.7 | 64.1 | 0.56倍（未達） |
+diff --git a/src/qwen4/q4_dense_turbo.cu b/src/qwen4/q4_dense_turbo.cu
+index 02dfc79..9334f3b 100644
+--- a/src/qwen4/q4_dense_turbo.cu
++++ b/src/qwen4/q4_dense_turbo.cu
+@@ -3081,7 +3081,7 @@ k_dt_hc_pre_fused_mxfp8_m1(
+ //   - Up:   dim3(512), 128 thr (4 warps = 4 cols/CTA, 512*4=2048 EXACT), 4 CTA/SM = 16 warps/SM, 100% pre-wait Wu prefetch!
+ //   - NVFP4 uses 16-elem dt_dot16_unpacked_u4 -> 2x fewer f32/fmaf AND BIT-EXACT w/ M=1!
+ template <int FMT, int T_MAX, bool UsePDL>
+-__global__ void __launch_bounds__(256, 2)
++__global__ void __launch_bounds__(256, 3)
+ k_dt_hc_down_inj_2k(
+     const void* __restrict__ Wd_v, const void* __restrict__ Wds_v, const float* __restrict__ Wd_out,
+     const uint16_t* __restrict__ W_inj,
+@@ -4139,7 +4139,7 @@ k_dt_hc_pre_fused_tc_m8(
+ // Kernel B2: up[8192,256] + Mix, Grid = 512, Block = 128 (4 warps = 4 cols/CTA, 512*4=2048 EXACT, 0 straggler!)
+ //   When `lo_part16_opt != nullptr`, reduces 16 L2-resident Split-K partials + SiLU(v * wd_out * 0.25f) on-the-fly!
+ template <int FMT, int T_MAX, bool UsePDL>
+-__global__ void __launch_bounds__(128, 4)
++__global__ void __launch_bounds__(128, 6)
+ k_dt_hc_up_mix_2k(
+     const void* __restrict__ Wu_v, const void* __restrict__ Wus_v, const float* __restrict__ Wu_out,
+     const float* lo_f32, const __half* lo_h,

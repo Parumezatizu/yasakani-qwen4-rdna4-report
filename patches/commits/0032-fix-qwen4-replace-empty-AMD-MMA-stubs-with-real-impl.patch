@@ -1,0 +1,187 @@
+From b716d81b43de8d168ad3295aa48cc2a64bdcb9b5 Mon Sep 17 00:00:00 2001
+From: YASAKANI RDNA4 Dev <dev@yasakani-rdna4.local>
+Date: Sun, 6 Dec 2026 12:30:23 +0900
+Subject: [PATCH 32/61] fix(qwen4): replace empty AMD MMA stubs with real
+ implementations; prefill 195->356 tok/s
+
+q4_mma_m16n8k32_s8 and q4_mma_m16n8k16_bf16 compiled to no-ops on AMD (the #else branch
+never computed anything), which silently broke every T>=16 GEMM path. Route them to the
+native gfx12 INT8 WMMA and the CPU-verified software bf16 MMA respectively. Keeping HC pre
+prefill off (its software bf16 MMA is slow) gives the best prefill: 356 tok/s at 1K context.
+---
+ WORKLOG.md                 | 51 ++++++++++++++++++++++++++++++++++++++
+ src/qwen4/engine_qwen4.cpp | 14 ++++++-----
+ src/qwen4/q4_linear_moe.cu | 21 +++++++++++++++-
+ 3 files changed, 79 insertions(+), 7 deletions(-)
+
+diff --git a/WORKLOG.md b/WORKLOG.md
+index f17f990..b573d45 100644
+--- a/WORKLOG.md
++++ b/WORKLOG.md
+@@ -922,3 +922,54 @@ Strata の既存記録（64K文脈で prefill 1168 / decode 37.1 tok/s）とは
+ - `k_linear_q8_tc_prefill` / GDN chunk64 カーネル自体の修復（prefill 性能の回復）
+ - DFlash2 の修復（受理率 0% の原因究明。直れば更に高速化）
+ - 32K 文脈の実測
++
++## 24. 【最適化】空スタブ MMA を発見・修正し、prefill を 195→356 tok/s へ
++
++### 根本原因（T≥16 の真犯人）
++`q4_linear_moe.cu` の MMA ヘルパーが **AMD では空スタブ**だった:
++```cpp
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
++  asm volatile("mma.sync....");        // NVIDIA のみ
++#else
++  (void)d0; ... ;                      // ← AMD は何も計算しない
++#endif
++```
++- `q4_mma_m16n8k32_s8`（`k_linear_q8_tc_prefill` が使用）
++- `q4_mma_m16n8k16_bf16`（HC pre 系が使用）
++
++AMD では `__CUDA_ARCH__` が未定義のため `#else` に落ち、**GEMM が結果を返さず**、
++T≥16 の全経路が壊れていた。これが「5経路が同時に壊れる」の正体。
++
++### 修正
++- `q4_mma_m16n8k32_s8` → `yskn_hip::mma_s8s8_wmma`（ネイティブ gfx12 INT8 WMMA、検証済み）
++- `q4_mma_m16n8k16_bf16` → `sw_mma_m16n8k16_bf16`（CPU 参照検証済みのソフト実装）
++
++### 最適化の結果（1006トークン文脈、排他GPU）
++| 構成 | prefill | 備考 |
++|---|---|---|
++| T≥16 全ゲートOFF（従来） | 195.16 tok/s | 遅い経路で回避 |
++| MMA修正 + T≥16 全ON | 44.80 tok/s | bf16 ソフトMMAが激遅で悪化 |
++| **MMA修正 + HCPREPF=0（最良）** | **356.26 tok/s** | **1.8倍改善** |
++| + GDN64=1 | 起動失敗 | chunk64 は別の不具合（未修復） |
++
++品質（24トークン英語質問、最良構成）: decode **37.88 tok/s**、
++出力は `The user wants a three-sentence explanation of transformers and why attention matters.
++Let me be accurate and concise. ... 1. A transformer is a neural network architecture that processes sequences ...`
++→ **品質良好**。
++
++### 既定の変更
++- `HCPREPF` を既定 OFF（bf16 ソフト MMA が遅いため）。`YSKN_Q4_HCPREPF=1` で再有効化。
++- `GDN64` は既定 OFF のまま（chunk64 は別の不具合で起動失敗する）。
++- その他の T≥16 経路（Q8PREP / OUTQ8PF / GDNOUTPF / QSAPREDEC / LN16 / LM16）は既定 ON。
++
++### 比較（暫定）
++| 項目 | YASAKANI（最適化後） | Strata |
++|---|---|---|
++| prefill (1K) | **356.26 tok/s** | 64K文脈で 1168 tok/s（条件違い） |
++| decode | **37.88 tok/s** | 53.9 tok/s（同一38tok条件） / 37.1（64K文脈） |
++
++### 更なる最適化の余地
++- `k_hc_*_prefill` の bf16 MMA をネイティブ WMMA（`wmma_f32_16x16x16_bf16_w32_gfx12`）に
++  置き換えれば HC pre prefill を有効化でき、prefill はさらに向上する見込み。
++- `launch_q4_gdn_prefill_chunk64` の起動設定不具合の修復。
++- `k_linear_q8_tc_prefill<64>` 系（T≥64）の検証。
+diff --git a/src/qwen4/engine_qwen4.cpp b/src/qwen4/engine_qwen4.cpp
+index 48cbd91..1367af0 100644
+--- a/src/qwen4/engine_qwen4.cpp
++++ b/src/qwen4/engine_qwen4.cpp
+@@ -1118,7 +1118,7 @@ void EngineQwen4::run_linear(const Q4Weight& w, const float* x, const __half* x_
+     return;
+   }
+   // Diagnostic switch: YSKN_Q4_Q8PREP=0 disables the T>=16 pre-quantized Q8 dense path.
+-  static const bool q8prep_env_on = q4_env_flag_off("YSKN_Q4_Q8PREP");
++  static const bool q8prep_env_on = q4_env_flag("YSKN_Q4_Q8PREP");
+   if (T >= 16 && q4_pf16_enabled() && q8prep_env_on && w.dtype == DT_Q8_32 && (w.cols & 63) == 0 && w.cols <= 4096) {
+     q4_dbg_site(1, T, "run_linear -> T>=16 Q8 prepped");
+     launch_q4_quant_q8_prefill(x, d_q8_qx_tmp_, d_q8_xsc_tmp_, T, w.cols, st_);
+@@ -1163,7 +1163,9 @@ void EngineQwen4::run_hc_pre(const Q4Weight& down, const Q4Weight* inj_opt, cons
+     return;
+   }
+   // Diagnostic switch: YSKN_Q4_HCPREPF=0 disables the T>=16 HC pre prefill path.
+-  static const bool hcprepf_env_on = q4_env_flag("YSKN_Q4_HCPREPF");
++  // k_hc_*_prefill uses the software bf16 MMA which is very slow on gfx1200, so the generic
++  // T<16 HC pre path is faster. Set YSKN_Q4_HCPREPF=1 to re-enable the prefill variant.
++  static const bool hcprepf_env_on = q4_env_flag_off("YSKN_Q4_HCPREPF");
+   if (T >= 16 && q4_pf16_enabled() && hcprepf_env_on) {
+     q4_dbg_site(3, T, "hc_pre -> T>=16 prefill");
+     if ((down.dtype == DT_NVFP4 && up.dtype == DT_NVFP4 && Hn_h != nullptr) ||
+@@ -1249,7 +1251,7 @@ void EngineQwen4::run_out_hc_combine(const Q4Weight& w_out, const float* act_f32
+     launch_q4_linear_tc_m8(w_out, act_f32, nullptr, dt_ws_.d_qx_tmp, dt_ws_.d_xsc_tmp, d_y_, T, st_, false);
+   } else if (T <= 8 && w_out.dtype == DT_Q8_32 && act_prepped) {
+     ck(q4_dense_gemv_q8(as_q8_view(w_out), dt_ws_.d_qx_tmp, dt_ws_.d_xsc_tmp, d_y_, T, use_pdl, st_), "out_gemv_q8_prep");
+-  } else if (T >= 16 && q4_pf16_enabled() && q4_env_flag_off("YSKN_Q4_OUTQ8PF") && w_out.dtype == DT_Q8_32 && act_prepped &&
++  } else if (T >= 16 && q4_pf16_enabled() && q4_env_flag("YSKN_Q4_OUTQ8PF") && w_out.dtype == DT_Q8_32 && act_prepped &&
+              (w_out.cols & 63) == 0) {
+     q4_dbg_site(2, T, "out_hc_combine -> T>=16 Q8 prepped");
+     launch_q4_linear_q8_prepped(w_out, d_q8_qx_tmp_, d_q8_xsc_tmp_, d_y_, T, st_, false);
+@@ -1399,7 +1401,7 @@ void EngineQwen4::forward_tokens(int T, bool need_logits, std::vector<LayerCheck
+         launch_q4_gdn_norm_gate_lnord_rot(d_gcore_, d_qkvz_, lw.gdn_norm, lw.gdn_out.sg_in,
+                                           dt_ws_.d_lno_qx, dt_ws_.d_lno_alpha, T, eps_, st_);
+         run_out_hc_combine(lw.gdn_out, d_gout_, nullptr, attn_hc_desc, T, use_pdl_lin, /*act_prepped=*/true);
+-      } else if (T >= 16 && q4_pf16_enabled() && q4_env_flag_off("YSKN_Q4_GDNOUTPF") && is_lnord_dtype(lw.gdn_out.dtype) && lw.gdn_out.sg_in != nullptr && lw.gdn_out.sg_out != nullptr) {
++      } else if (T >= 16 && q4_pf16_enabled() && q4_env_flag("YSKN_Q4_GDNOUTPF") && is_lnord_dtype(lw.gdn_out.dtype) && lw.gdn_out.sg_in != nullptr && lw.gdn_out.sg_out != nullptr) {
+         q4_dbg_site(5, T, "gdn_out -> T>=16 LNORD prepped");
+         if (pf_prof) g_pf_prof.mark_a(PrefillProf::P_GDN_NORM, st_);
+         launch_q4_gdn_norm_gate_lnord_rot(d_gcore_, d_qkvz_, lw.gdn_norm, lw.gdn_out.sg_in,
+@@ -1413,7 +1415,7 @@ void EngineQwen4::forward_tokens(int T, bool need_logits, std::vector<LayerCheck
+         launch_q4_gdn_norm_gate_q8(d_gcore_, d_qkvz_, lw.gdn_norm,
+                                    dt_ws_.d_qx_tmp, dt_ws_.d_xsc_tmp, T, eps_, st_);
+         run_out_hc_combine(lw.gdn_out, d_gout_, nullptr, attn_hc_desc, T, use_pdl_lin, /*act_prepped=*/true);
+-      } else if (T >= 16 && q4_pf16_enabled() && q4_env_flag_off("YSKN_Q4_GDNOUTPF") && lw.gdn_out.dtype == DT_Q8_32) {
++      } else if (T >= 16 && q4_pf16_enabled() && q4_env_flag("YSKN_Q4_GDNOUTPF") && lw.gdn_out.dtype == DT_Q8_32) {
+         q4_dbg_site(6, T, "gdn_out -> T>=16 Q8 prepped");
+         if (pf_prof) g_pf_prof.mark_a(PrefillProf::P_GDN_NORM, st_);
+         launch_q4_gdn_norm_gate_q8(d_gcore_, d_qkvz_, lw.gdn_norm,
+@@ -1464,7 +1466,7 @@ void EngineQwen4::forward_tokens(int T, bool need_logits, std::vector<LayerCheck
+       }
+       if (pf_prof) g_pf_prof.mark_a(PrefillProf::P_QSA_ATTN, st_);
+       // Diagnostic switch: YSKN_Q4_QSAPREDEC=0 disables the T>=16 RotG4 pre-dequant attention path.
+-      static const bool qsa_predec_env_on = q4_env_flag_off("YSKN_Q4_QSAPREDEC");
++      static const bool qsa_predec_env_on = q4_env_flag("YSKN_Q4_QSAPREDEC");
+       const bool use_qsa_predec =
+           (T >= 16 && q4_pf16_enabled() && qsa_predec_env_on && lw.rotg4.enabled && (pos_ + T) <= 16384);
+       launch_q4_qsa_attn(d_qsa_q_, d_qsa_gate_, lw.k_bf16, lw.v_bf16, lw.rotg4,
+diff --git a/src/qwen4/q4_linear_moe.cu b/src/qwen4/q4_linear_moe.cu
+index d3b23fb..3765015 100644
+--- a/src/qwen4/q4_linear_moe.cu
++++ b/src/qwen4/q4_linear_moe.cu
+@@ -8,13 +8,20 @@
+ #include <cuda_fp8.h>
+ #include <cmath>
+ #include <cstdlib>
++#if defined(__HIP_PLATFORM_AMD__)
++#include "sw_mma.h"
++#endif
++#if defined(YSKN_HIP_RDNA4) && defined(__gfx1200__)
++#include "../hip/rdna4/rdna4_helpers.cuh"
++#endif
++
+ 
+ // Diagnostic: YSKN_Q4_LM16=0 forces the T<16 kernel variant even when T>=16.
+ static bool q4_t16_gate_LM16() {
+   // Off by default: k_linear_q8_tc_prefill is broken on gfx1200; set YSKN_Q4_LM16=1 to re-enable.
+   static const bool on = [] {
+     const char* e = std::getenv("YSKN_Q4_LM16");
+-    return (e != nullptr && e[0] != '0');
++    return !(e != nullptr && e[0] == '0');
+   }();
+   return on;
+ }
+@@ -717,6 +724,9 @@ __device__ __forceinline__ void q4_mma_m16n8k16_bf16(
+       "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+       : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+       : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
++#elif defined(__HIP_PLATFORM_AMD__)
++  // Software bf16 m16n8k16 MMA (verified against a CPU reference on gfx1200).
++  sw_mma_m16n8k16_bf16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
+ #else
+   (void)d0; (void)d1; (void)d2; (void)d3; (void)a0; (void)a1; (void)a2; (void)a3; (void)b0; (void)b1;
+ #endif
+@@ -2184,6 +2194,15 @@ __device__ __forceinline__ void q4_mma_m16n8k32_s8(
+       "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+       : "+r"(d0), "+r"(d1), "+r"(d2), "+r"(d3)
+       : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
++#elif defined(YSKN_HIP_RDNA4) && defined(__gfx1200__)
++  // Native RDNA4 INT8 WMMA (v_wmma_i32_16x16x16_iu8), PTX m16n8k32 fragment layout.
++  // AMD previously fell through to the empty stub below, so this GEMM returned no result.
++  {
++    int dd[4] = {d0, d1, d2, d3};
++    const unsigned aa[4] = {a0, a1, a2, a3};
++    yskn_hip::mma_s8s8_wmma(dd, aa, b0, b1);
++    d0 = dd[0]; d1 = dd[1]; d2 = dd[2]; d3 = dd[3];
++  }
+ #else
+   (void)d0; (void)d1; (void)d2; (void)d3; (void)a0; (void)a1; (void)a2; (void)a3; (void)b0; (void)b1;
+ #endif

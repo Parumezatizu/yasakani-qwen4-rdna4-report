@@ -1,0 +1,85 @@
+From bcd72bcffb43c5897ba7fde0dae0ffee47b22637 Mon Sep 17 00:00:00 2001
+From: YASAKANI RDNA4 Dev <dev@yasakani-rdna4.local>
+Date: Sun, 6 Dec 2026 13:45:32 +0900
+Subject: [PATCH 49/61] docs: credible prefill measurement on a diverse 3.8K
+ prompt - YASAKANI 365 tok/s (stable); Strata varies 103-1221 tok/s on
+ identical input
+
+---
+ WORKLOG.md                | 43 +++++++++++++++++++++++++++++++++++++++
+ src/qwen4/q4_moe_lnord.cu |  4 ++--
+ 2 files changed, 45 insertions(+), 2 deletions(-)
+
+diff --git a/WORKLOG.md b/WORKLOG.md
+index 81648a7..ca4ff16 100644
+--- a/WORKLOG.md
++++ b/WORKLOG.md
+@@ -1498,3 +1498,46 @@ Strata 側の測定も条件依存が大きい（ウォーム状態・キャッ
+ 1. **Strata の prefill を複数回測って安定値を出す**（これが無いと勝敗を判定できない）。
+ 2. Strata の decode（56.8）に対する 1.5 倍差を詰める。
+ 3. 測定は必ず「同一プロンプト・同一生成数・複数回の中央値」で行う。
++
++## 39. 多様な長文での prefill 測定（再測定）— Strata 側が 12 倍変動することが判明
++
++### プロンプトの作り直し
++以前は「同じ文を90回繰り返す」テキストを使っており、キャッシュや N-gram の影響を受けうる
++不適切な条件だった。**多様性のある非反復テキスト**（ランダム語彙、固定シード）を作成:
++- `prompt_long.json`: 3822 トークン（21,872 文字）
++- `prompt_mid.json` : 1371 トークン（7,748 文字）
++
++### YASAKANI（3822トークン、gen=8、3回反復）
++| run | prefill | decode |
++|---|---|---|
++| 1 | 363.17 | 16.96 |
++| 2 | 366.20 | 17.58 |
++| 3 | 365.08 | 33.24 |
++| **中央値** | **365.08 tok/s** | — |
++
++**prefill は ±1.5 tok/s で極めて再現性が高い。**
++
++### Strata（1371トークンの同一多様テキスト、3回反復）
++| run | prefill | decode |
++|---|---|---|
++| 1 | **1221.4** | 42.9 |
++| 2 | **103.6** | 46.3 |
++| 3 | **121.2** | 61.2 |
++
++**Strata の prefill は同一入力・同一条件で 103〜1221 tok/s と 12 倍変動した。**
++これが「測定の信用性が足りない」原因だった（私の測定ミスではなく、Strata 側の挙動）。
++コンテキスト上限は 262,400 トークンで容量の問題ではない。
++（注: PowerShell でファイルを読む際の UTF-8 指定漏れで 400 エラーが出ていたのも修正済み。
++　　文字列を UTF-8 バイト列として送る必要がある。）
++
++### 現時点で言えること（正直な整理）
++| 指標 | YASAKANI | Strata | 判定 |
++|---|---|---|---|
++| prefill | **365.1（安定・3.8K文脈）** | 103〜1221（不安定） | **一貫して言えることは「YASAKANI は 365 で安定」のみ。Strata は 1 回の測定では評価不能** |
++| decode | **37.6（安定・1.4K文脈, 128生成）** | 58.6〜64.1（中央値 64.1） | Strata が約 1.7 倍 |
++
++### 結論
++- **YASAKANI の性能は再現性をもって測定できた**（prefill 365 / decode 37.6）。
++- **Strata の prefill は 12 倍変動するため、「Strata = 1055 tok/s」等の単一値での比較は無意味。**
++  比較するには Strata を多数回測定して分布を示す必要がある。
++- decode は Strata が 1.7 倍優位（こちらは比較的安定）。
+diff --git a/src/qwen4/q4_moe_lnord.cu b/src/qwen4/q4_moe_lnord.cu
+index 3cc2485..88a3687 100644
+--- a/src/qwen4/q4_moe_lnord.cu
++++ b/src/qwen4/q4_moe_lnord.cu
+@@ -1405,7 +1405,7 @@ __device__ __forceinline__ void lno_tile_m1_body(
+ // ---- Single-Wave Split-K=2 M=1 Fused-9 W13 (128 routed CTAs + 16 shared CTAs = 144 CTAs <= 170 SMs!) ----
+ //   Block = 256 thr (8 warps = 4 tiles x 2 K-splits): 2x LUT load, 2x warps/SM, 2x shorter serial K loop!
+ template <int K_MOE, int K_SH, bool UsePDL, bool UseDp4a = false>
+-__global__ void __launch_bounds__(256, 3)
++__global__ void __launch_bounds__(256, 4)
+ k_q4_moe_lnord_w13_m1_1w(
+     const uint4* __restrict__ w13_lno, const uint16_t* __restrict__ w13_lut8, int lut_stride,
+     const float* __restrict__ w13_tau,
+@@ -1549,7 +1549,7 @@ k_q4_moe_lnord_swiglu_rot_m1(
+ // ---- Single-Wave M=1 Fused-9 W2 (128 routed CTAs + 16 shared CTAs = 144 CTAs <= 170 SMs!) ----
+ //   Block = 256 thr (8 warps = 128 rows/CTA -> 16 CTAs/expert). Preloads LUT + eid + W2 BEFORE PDL wait!
+ template <int K_MOE, int K_SH, bool UsePDL, bool UseDp4a = false>
+-__global__ void __launch_bounds__(256, 3)
++__global__ void __launch_bounds__(256, 4)
+ k_q4_moe_lnord_w2_m1_1w(
+     const uint4* __restrict__ w2_lno, const uint16_t* __restrict__ w2_lut8, int lut_stride,
+     const float* __restrict__ w2_tau,

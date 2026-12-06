@@ -1,0 +1,48 @@
+From ddf79ea0f58c600696962958750d3933c8c0f193 Mon Sep 17 00:00:00 2001
+From: YASAKANI RDNA4 Dev <dev@yasakani-rdna4.local>
+Date: Sun, 6 Dec 2026 12:14:47 +0900
+Subject: [PATCH 29/61] docs: OpenAI-compatible API verified working (health +
+ chat/completions 200); DFlash2 must be disabled (0% accept, 3.5 vs 33 tok/s)
+
+---
+ WORKLOG.md | 30 ++++++++++++++++++++++++++++++
+ 1 file changed, 30 insertions(+)
+
+diff --git a/WORKLOG.md b/WORKLOG.md
+index 294b5e5..3f0d1e0 100644
+--- a/WORKLOG.md
++++ b/WORKLOG.md
+@@ -828,3 +828,33 @@ YASAKANI は VRAM を **15.07 GiB** 使用する。RX 9060 XT の総 VRAM は 15
+    を port 18096 で起動 → `/health` と `/v1/chat/completions` を検証。
+ 3. YASAKANI を停止 → Strata 復帰 → `/health` 200 を確認。
+ 4. 同一プロンプトで品質・速度を逐次比較し、比較表を記録。
++
++## 22. 【達成】OpenAI 互換 API が動作 / DFlash2 が性能を破壊
++
++### 導入成功
++- モデルフォルダ作成: `C:\AI\yasakani-rdna4\models\qwen4-35b-a3b-quality-16gb-v2\yasakani.json`
++  （architecture qwen4_moe、files で ../*.yskn, ../qwen4.ple4, ../q4_dflash2_q8.yskn, ../tiktoken.model を参照）
++- 依存導入: `pip install tiktoken tokenizers jinja2`、`YASAKANI_QWEN4_DLL` を build-gfx1200\bin に設定
++- `python -m yasakani info --model-dir ...` → tokenizer ok、plan P3 / ctx=32K / VRAM 15.72 GiB 見積
++- `python -m yasakani serve --host 127.0.0.1 --port 18096 --max-ctx 8192`
++  - **`GET /health` → 200** `{"status":"ok","version":"0.6.5","model":"qwen4-35b-a3b-quality-16gb-v2",...}`
++  - **`POST /v1/chat/completions` → 200** 正しい OpenAI 形式の JSON
++- 検証後 Strata 復帰・health OK を確認済み。
++
++### 問題1: DFlash2 が性能を破壊（最重要）
++レスポンスの timings:
++- `draft_mode: "dflash2"`, `draft_n: 133`, `draft_n_accepted: 0`（**受理率 0%**）
++- `predicted_per_second: 3.51`（DFlash2 無効時の実測は 32.95 tok/s）→ **約 1/9 に低下**
++- `prompt_per_second: 19.89`
++DFlash2 のドラフトが全て棄却され、その分の計算だけが無駄になっている。
++→ **`--no-draft` を付けるべき**（次の最優先）。
++
++### 問題2: 出力が破綻（`"The!!!!!!!!!!!!!!!!!!!!!!\n"`）
++DFlash2 の棄却ドラフトによる状態汚染か、サーバー側のサンプリング設定が原因と推定。
++`--no-draft` で解消するかを確認する。
++
++### 次ラウンド（最適化）
++1. `serve --no-draft` で再測定（品質・速度）。目標: decode 約 33 tok/s の回復。
++2. 必要なら `--temperature 0` / thinking 無効化などのサーバーオプションを調整。
++3. 同一プロンプトで Strata と逐次比較し、比較表を作成。
++4. 可能なら `--max-ctx` を 32K まで上げて長文脈を確認。

@@ -1,0 +1,42 @@
+From d307d3ad04f453380302e4f7851b42d2e7e10867 Mon Sep 17 00:00:00 2001
+From: YASAKANI RDNA4 Dev <dev@yasakani-rdna4.local>
+Date: Sun, 6 Dec 2026 12:53:41 +0900
+Subject: [PATCH 36/61] docs: adopt the 16GB quality v2 model; the 12GB
+ speed-light tier degrades quality noticeably (user report) - revert to 16GB
+ baseline
+
+---
+ WORKLOG.md | 23 +++++++++++++++++++++++
+ 1 file changed, 23 insertions(+)
+
+diff --git a/WORKLOG.md b/WORKLOG.md
+index c608d64..a3bc5ca 100644
+--- a/WORKLOG.md
++++ b/WORKLOG.md
+@@ -1091,3 +1091,26 @@ HuggingFace から `qwen4-35b-a3b-speed-light-12gb-v2.yskn`（11,641,580,288 B
+   ビット抽出で済むため高速。**方式の違いが prefill 2.4 倍の差の主因**。
+ - prefill 2.4 倍を詰めるには LNORD デコードの再設計が必要（本セッションの範囲外）。
+ - decode 1.22 倍は射程内。**DFlash2 の修復**が最短（現在 受理率 0%）。
++
++## 28. 【方針訂正】モデルは 16GB v2 を採用（12GB は不採用）
++
++**ユーザー判断: 12GB speed-light v2 は品質劣化が著しいため不採用。16GB quality v2 を正式採用。**
++
++第27節の「12GB が全項目で優位」という記述は**速度・VRAM の測定値としては事実**だが、
++**品質の評価が不十分だった**（私の単発プロンプトでは良好に見えたが、実際には劣化が著しい）。
++速度だけを根拠に既定を切り替えるべきではなかった。以後 **16GB v2 を基準**に最適化する。
++
++- 採用モデル: `qwen4-35b-a3b-quality-16gb-v2.yskn`（14.59 GiB、VRAM 15.07 GiB 使用）
++- 逆転しないよう、12GB モデルは設定から外す（ファイルは残置）。
++- 16GB v2 の VRAM 余力は約 0.85 GiB のみ → 長文脈は限定的（8K 前後）。
++
++### 16GB v2 での現状値（再掲）
++| 指標 | YASAKANI(16GB v2) | Strata(1.4K) | 必要倍率 |
++|---|---|---|---|
++| prefill (1006 tok) | 356.26 tok/s | 1055.3 tok/s | **2.96倍** |
++| decode | 37.88 tok/s | 49.6 tok/s | **1.31倍** |
++
++### 次の一手
++1. `--profile`（`profile_decode`）で decode のカーネル別内訳を取得し、31% の差の原因を特定。
++2. その結果に基づき decode を最適化（DFlash2 修復を含む）。
++3. prefill は LNORD デコード再設計が必要（2.96倍は設定変更では不可能と判明済み）。

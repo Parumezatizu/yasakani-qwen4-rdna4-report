@@ -1,0 +1,73 @@
+From 984f97956873e994aff1d83b9aaf760c31b49381 Mon Sep 17 00:00:00 2001
+From: YASAKANI RDNA4 Dev <dev@yasakani-rdna4.local>
+Date: Sun, 6 Dec 2026 12:08:18 +0900
+Subject: [PATCH 25/61] fix(qwen4): gate the T>=64 GDN chunk64 prefill (broken
+ on gfx1200) - long prompts now work
+
+T=64 and T=246 crashed with 'lmhead_q8: invalid argument'; routing the T>=64 branch to the
+generic conv+state path fixes it. Measured on an exclusive GPU with native WMMA:
+  T=64 : prefill 133.5 tok/s, decode 32.3 tok/s
+  T=246: prefill 183.5 tok/s, decode 33.0 tok/s, VRAM 15.05 GiB
+---
+ WORKLOG.md                 | 36 ++++++++++++++++++++++++++++++++++++
+ src/qwen4/engine_qwen4.cpp |  3 ++-
+ 2 files changed, 38 insertions(+), 1 deletion(-)
+
+diff --git a/WORKLOG.md b/WORKLOG.md
+index e461378..ffd98f3 100644
+--- a/WORKLOG.md
++++ b/WORKLOG.md
+@@ -721,3 +721,39 @@ T=512 でも T=256 でも同じなので、**T 依存ではなく `--bench` 経
+ 2. エラー直前のカーネルを特定するため `YSKN_Q4_DBG_DISPATCH` と併用、または `cudaGetLastError` の
+    チェックを細かく入れる。
+ 3. 修正後、長文脈（8K/32K/64K）→ DFlash2 → 正式ベンチ → Strata 比較 → API 導入。
++
++## 20. 【修正完了】T≥64 の GDN chunk64 経路 → 長いプロンプトが動作し、速度も取得
++
++### 閾値の特定
++| T | 結果 |
++|---|---|
++| 32 | 成功（prefill 18.13 tok/s / decode 16.36 tok/s） |
++| **64** | **`lmhead_q8: invalid argument`（ハード失敗）** |
++| 246 | 同上 |
++
++T=64 はコード上の実在する閾値と一致（`T >= 64` で `launch_q4_gdn_prefill_chunk64` に切替、
++および `k_linear_q8_tc_prefill<64>` 系）。前半の T≥16 問題と同じ「大きいタイルのカーネルが
++gfx1200 で壊れている」という共通パターン。
++
++### 修正
++`T >= 64` の GDN chunk64 経路を既定で回避し、`T < 64` の汎用 conv+state 経路へ誘導。
++`YSKN_Q4_GDN64=1` で再有効化可能。
++
++### 修正後の実測（排他 GPU、ネイティブ WMMA、`--kv-rotg4 --no-graph`）
++| T | prefill | decode | VRAM |
++|---|---|---|---|
++| 32 | 18.13 tok/s | 16.36 tok/s（61.11 ms/tok） | 15.05 GiB |
++| 64 | **133.51 tok/s** | **32.29 tok/s**（30.97 ms/tok） | 15.05 GiB |
++| 246 | **183.47 tok/s** | **32.95 tok/s**（30.35 ms/tok） | 15.05 GiB |
++
++**長いプロンプト（246トークン）が正常動作し、デコード約 33 tok/s を達成。**
++これは Strata のベースライン（64K文脈で decode 37.1 tok/s）と同水準。
++ロード時間は約 30〜32 秒（排他環境）。
++
++### 残課題
++- 品質: 日本語・コード生成の検証（未実施）
++- 長文脈: 1K / 8K / 32K / 64K での動作と速度（未実施）
++- DFlash2 の検証（未実施）
++- OpenAI 互換 API としての導入（未実施）
++- Strata との正式比較（未実施）
++- 壊れたカーネル群（`k_linear_q8_tc_prefill` / chunk64 系）自体の修正による性能回復（将来課題）
+diff --git a/src/qwen4/engine_qwen4.cpp b/src/qwen4/engine_qwen4.cpp
+index 24cbf63..48cbd91 100644
+--- a/src/qwen4/engine_qwen4.cpp
++++ b/src/qwen4/engine_qwen4.cpp
+@@ -1382,7 +1382,8 @@ void EngineQwen4::forward_tokens(int T, bool need_logits, std::vector<LayerCheck
+         launch_q4_gdn_conv_l2_ab(d_qkvz_, d_ab_, lw.gdn_conv1d, lw.gdn_conv_st, lw.gdn_A_log, lw.gdn_dt_bias,
+                                  q_dst, k_dst, v_dst, b_dst, g_dst, T, st_, /*write_state=*/false, qkvz8_dst);
+         launch_q4_gdn_state(q_dst, k_dst, v_dst, b_dst, g_dst, lw.gdn_S, d_gcore_, T, st_, /*write_state=*/false);
+-      } else if (T >= 64) {
++      } else if (T >= 64 && q4_env_flag_off("YSKN_Q4_GDN64")) {
++        // YSKN_Q4_GDN64=1 re-enables the chunk64 GDN prefill (broken on gfx1200).
+         launch_q4_gdn_prefill_chunk64(
+             d_qkvz_, d_ab_, lw.gdn_conv1d, lw.gdn_conv_st, lw.gdn_A_log, lw.gdn_dt_bias,
+             d_gq_, d_gk_, d_gv_, d_gz_, d_gbeta_, d_gg_, lw.gdn_S, d_gcore_, T, gdn_wy_, st_);

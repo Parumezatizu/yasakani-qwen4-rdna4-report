@@ -1,0 +1,48 @@
+From 5582a714831d3d923376e2da42df969ee028e75c Mon Sep 17 00:00:00 2001
+From: YASAKANI RDNA4 Dev <dev@yasakani-rdna4.local>
+Date: Sun, 6 Dec 2026 11:53:35 +0900
+Subject: [PATCH 20/61] docs: single common root cause likely - the T>=16 INT8
+ tensor-core GEMM family (k_linear_q8_tc_prefill +
+ launch_q4_linear_q8_prepped)
+
+---
+ WORKLOG.md | 29 +++++++++++++++++++++++++++++
+ 1 file changed, 29 insertions(+)
+
+diff --git a/WORKLOG.md b/WORKLOG.md
+index fff064d..8e3c4b2 100644
+--- a/WORKLOG.md
++++ b/WORKLOG.md
+@@ -600,3 +600,32 @@ The user's message is "a a a The capital of Japan is" —
+ `LM16=0` を固定し、`Q8PREP` / `GDNOUTPF` / `QSAPREDEC` / `OUTQ8PF` の2つ組を順に試して
+ 最小の組み合わせを特定する。最有力は `Q8PREP`（`launch_q4_linear` の T≥16 Q8 prepped）。
+ 特定後、両カーネルの T=16 端数処理（タイル32 に対する 16 行）を修正する。
++
++### 18.6 最小構成の探索結果と共通原因の推定
++| 設定 | 結果 |
++|---|---|
++| `LM16=0 + Q8PREP=0` | `-Em-Em-Em-Em...`（破綻） |
++| `LM16=0 + OUTQ8PF=0` | 流暢な英語だが文脈喪失 |
++| `LM16=0 + Q8PREP=0 + OUTQ8PF=0 + GDNOUTPF=0 + QSAPREDEC=0` | **文脈保持** |
++
++**個別に1つ外すだけでは足りない**（Q8PREP 単独、OUTQ8PF 単独、HCPREPF 単独はいずれも不十分）。
++→ 4つの prepped 経路すべてを止めて初めて正常化する。
++
++### 共通原因の推定（重要）
++`Q8PREP` / `OUTQ8PF` / `GDNOUTPF` はいずれも **`launch_q4_linear_q8_prepped`** を呼ぶ。
++`LM16` は **`k_linear_q8_tc_prefill`**（`launch_q4_linear` の T≥16 分岐）。
++両者は別関数だが、共通点は **「T≥16 でだけ使われる INT8 テンソルコア GEMM」** であること。
++
++→ **単一の根本原因（T≥16 の INT8 TC GEMM 系の実装不具合）が、複数の呼び出し経路として
++   表面化している**可能性が高い。5つの独立バグではなく、GEMM カーネル側の共通欠陥と考えるのが自然。
++
++疑わしい具体箇所:
++- T タイル 32/64 に対する端数処理（T=16 は 32 未満で半分が無効行）。
++- `mma_s8s8_wmma` は 8 出力列単位。16 列タイルを 1 回の呼び出しで賄おうとしていないか。
++- 共有スクラッチ `d_q8_qx_tmp_` / `d_q8_xsc_tmp_` のレイアウトが T≥16 のタイル順と不一致。
++
++### 次ラウンド
++1. `k_linear_q8_tc_prefill<32>` と `launch_q4_linear_q8_prepped` のカーネル本体を読み、
++   T=16（タイル32の端数）での行インデックス計算を確認。
++2. 可能なら T=16 の小行列で CPU 参照比較の単体テストを作り、数値のズレを直接観測。
++3. 修正 → 再現 → 長文 → 日英コード → DFlash2 → 長文脈 → 正式ベンチ → Strata 比較 → API 導入。

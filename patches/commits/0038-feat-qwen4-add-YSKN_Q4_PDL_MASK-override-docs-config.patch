@@ -1,0 +1,89 @@
+From 342c06061713f956a1ef722972214529bc711522 Mon Sep 17 00:00:00 2001
+From: YASAKANI RDNA4 Dev <dev@yasakani-rdna4.local>
+Date: Sun, 6 Dec 2026 13:04:41 +0900
+Subject: [PATCH 38/61] feat(qwen4): add YSKN_Q4_PDL_MASK override; docs:
+ config tuning exhausted, LNORD MoE has zero dp4a paths (all MMA) - dp4a GEMV
+ is the decode lever
+
+---
+ WORKLOG.md                 | 36 ++++++++++++++++++++++++++++++++++++
+ src/qwen4/engine_qwen4.cpp | 15 +++++++++++++++
+ 2 files changed, 51 insertions(+)
+
+diff --git a/WORKLOG.md b/WORKLOG.md
+index d00ae52..28d3a67 100644
+--- a/WORKLOG.md
++++ b/WORKLOG.md
+@@ -1151,3 +1151,39 @@ HuggingFace から `qwen4-35b-a3b-speed-light-12gb-v2.yskn`（11,641,580,288 B
+ 2. 5.79ms の隙間の削減（カーネル統合 or 起動方法）
+ 3. LM Head の量子化強化（モデル形式依存）
+ 4. DFlash2 修復（受理率0%の原因究明。成功すれば decode は大きく伸びる）
++
++## 30. 設定最適化の網羅と、decode カーネル再設計の着眼点
++
++### 設定レベルの追加試行（すべて 16GB v2・--no-graph 基準）
++| 試行 | prefill | decode | 判定 |
++|---|---|---|---|
++| 基準（HCPREPF=0, rotg4, lookup ON） | 356.26 | 37.88 | 基準 |
++| `--kv-bf16` | 341.00 | 32.18 | 悪化 |
++| `YSKN_Q4_HYBRID_LOOKUP=0` | 360.52 | **16.84** | **decode 半減**（ルックアップは有効機能） |
++| `YSKN_Q4_PDL_MASK=0` | 66.73(24tok) | 38.08 | ほぼ同等（誤差） |
++| PDL_MASK=0 + **Graph 有効** | 10.11(24tok) | 30.87 | 悪化（捕捉コスト） |
++| ルックアップ閾値緩和（n>=3,min=3,hist=0） | 12.33(24tok) | **38.61** | +2% のみ |
++
++→ **設定レベルは完全に打ち止め。** decode 38.6 tok/s が上限（Strata は 49.6）。
++
++### カーネル側の着眼点（重要）
++`q4_moe_lnord.cu` を全検索した結果:
++- `lno_mma_s8(...)` の呼び出しが **14箇所**
++- `__dp4a` / `dp4a_ss` の使用が **0箇所**
++
++つまり **LNORD MoE は全経路が MMA ベースで、dp4a の GEMV 経路が存在しない**。
++M=1（デコード）では MMA は:
++- 計算の 7/8 を捨てる（16x8x32 のうち有効なのは 1 列）
++- 1 回あたり約 44 命令のシャッフル（`wmma_a_from_ptx` 8 + `wmma_b_from_ptx` 4 + `wmma_d_to_ptx` 32）を払う
++
++**decode の moe.w13+w2（全体の30%）を dp4a ベースの GEMV に置き換えるのが本命の最適化**。
++gdn.qkvz+ab（14%）も同じ構造なので同時に効く。
++
++### 実装方針（次段階）
++1. `k_q4_moe_lnord_*_m1_*` 系のうち、M=1 専用カーネルに dp4a 版を追加
++   （`__dp4a` は shim で `__builtin_amdgcn_sudot4` にマップ済み・gfx11+ で動作確認済み）。
++2. LNORD の LUT デコードは 4 要素まとめて 1 回の dp4a に載せられる形に整える。
++3. CPU 参照（既に s8 MMA で検証済みのもの）と数値一致を確認してから差し替え。
++4. 効果測定は `--profile` の moe.w13+w2 / gdn.qkvz+ab の us/call で行う。
++
++これはカーネル新規実装を伴うため、1 ラウンドでは終わらない。段階的に進める。
+diff --git a/src/qwen4/engine_qwen4.cpp b/src/qwen4/engine_qwen4.cpp
+index 1367af0..8ef47e1 100644
+--- a/src/qwen4/engine_qwen4.cpp
++++ b/src/qwen4/engine_qwen4.cpp
+@@ -88,6 +88,20 @@ inline float ple_e4m3_host(uint8_t b) {
+   return f16_to_f32_host(h) * 256.0f;
+ }
+ 
++// Optional: YSKN_Q4_PDL_MASK=<n> overrides the default PDL launch mask (63). Mask 0 makes every
++// launch a plain <<<>>> launch, which is required for stream capture (graph) on AMD.
++static void q4_apply_env_pdl_mask() {
++  static bool done = false;
++  if (done) return;
++  done = true;
++  const char* e = std::getenv("YSKN_Q4_PDL_MASK");
++  if (e != nullptr) {
++    const int v = std::atoi(e);
++    q4_set_pdl_mask(v);
++    std::printf("[EngineQwen4] PDL mask = %d (from YSKN_Q4_PDL_MASK)\n", v);
++  }
++}
++
+ struct PrefillProf {
+   enum Cat {
+     P_EMB_PLE = 0,
+@@ -718,6 +732,7 @@ EngineQwen4::EngineQwen4(const std::string& yq4_path, const std::string& ple_pat
+   const char* ple_s = ple_is_mmap_
+                           ? (ple_meta_.is_ple4 ? "PLE4-mmap" : "PLE8-mmap")
+                           : (ple_meta_.is_ple4 ? "PLE4" : "PLE8");
++  q4_apply_env_pdl_mask();
+   std::printf("[EngineQwen4 v12-UltraFused-Tap4-LNORD-M8] Ready! VRAM=%.2f GiB | Host PLE=%.2f GiB (%s) | KV=%s | MoE=%s | HC=%s | Head=%s | DFlash2=%s | HybridLookup=%s(n>=%d,min=%d,hist>=%d) | Vision=OnDemand | SMs=%d\n",
+               double(vram_bytes()) / (1024.0 * 1024.0 * 1024.0),
+               double(host_ple_bytes_) / (1024.0 * 1024.0 * 1024.0),

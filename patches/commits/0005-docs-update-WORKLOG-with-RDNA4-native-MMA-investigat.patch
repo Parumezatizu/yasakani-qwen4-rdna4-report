@@ -1,0 +1,60 @@
+From 18bde9573a899ef5b71de9df06c3f1abee1c4eaa Mon Sep 17 00:00:00 2001
+From: YASAKANI RDNA4 Dev <dev@yasakani-rdna4.local>
+Date: Sun, 6 Dec 2026 09:16:49 +0900
+Subject: [PATCH 05/61] docs: update WORKLOG with RDNA4 native MMA
+ investigation results
+
+---
+ WORKLOG.md | 28 +++++++++++++++++++++-------
+ 1 file changed, 21 insertions(+), 7 deletions(-)
+
+diff --git a/WORKLOG.md b/WORKLOG.md
+index 97a9195..2228aa5 100644
+--- a/WORKLOG.md
++++ b/WORKLOG.md
+@@ -86,17 +86,30 @@
+   - ベンチマークタイムアウト（デフォルト 600s）と強制終了。
+   - 状態ファイル `bench_state.json` への保存。
+ 
++### 8. RDNA4 ネイティブ MMA 調査（2026-12-06）
++- **`__builtin_amdgcn_sdot4`**: gfx1200 で "needs target feature dot1-insts" エラー。
++  `-mcpu=gfx1200x4` ではコンパイル成功するが、逆アセンブルに v_dot 指令が含まれず、実効なし。
++- **rocWMMA**: ROCm 7.14 SDK に同梱されていない。
++- **inline asm v_wmma**: RDNA4 の WMMA は wave64 ベースであり、wave32 では直接使用不可可能性が高い。
++- **結論**: RDNA4 ネイティブ MMA 命令への置換は現状では実装不可能。software emulation が唯一の選択肢。
++  最適化方向: shared memory 集約、演算回数削減、または Strata のような別アーキテクチャへの移植。
++
++### 9. CLI 拡張（2026-12-06）
++- **`--dump-logits` オプション追加**: 生成後、logits の最初の 64 要素をテキストファイルにダンプ。
++  将来の parity check（AMD vs NVIDIA 比較）に使用可能。
++- 検証: logits ダンプ成功、値は妥当（NaN/ゼロではない）。
++
+ ## 進行中の作業
+-- `sw_mma.h` s8 版のバグ調査（MoE パスで delayed launch failure）。
+-- CPU 参照実装との logits 比較による正当性検証。
+-- RDNA4 ネイティブ WMMA / integer dot product への置換。
++- CPU 参照実装との出力正しさ検証（vocab ファイルが必要、未解決）。
++- sw_mma.h s8 版のバグ調査（MoE パスで delayed launch failure、インライン版は正常）。
++- software emulation の最適化（shared memory 集約）。
+ - より長いコンテキスト（8K/32K/64K）のベンチマーク。
+ - DFlash2 on/off 比較。
+ 
+ ## 次のステップ
+-1. `sw_mma.h` s8 バグの原因特定と修正。
+-2. CPU 参照との parity check（少数トークンの logits 比較）。
+-3. RDNA4 native MMA（rocWMMA / v_dot_s32_s32_s32）への置き換え検討。
++1. vocab ファイルを取得して tokenizer を動作させ、実プロンプトでの生成テスト。
++2. Strata との logits 比較（Strata が同じモデルを使用しているため）。
++3. software emulation の shared memory 最適化。
+ 4. CUDA Graph の AMD 対応。
+ 5. 8K/32K/64K ベンチマーク（正式、排他 GPU）。
+ 6. Strata との正式比較。
+@@ -106,4 +119,5 @@
+ - 全 MMA software emulation の出力正しさ（CPU 参照未比較）。
+ - CUDA Graph の AMD での動作（現状は失敗）。
+ - DFlash2 / PLE offload の AMD での動作（未検証）。
+-- NVFP4/MXFP8 経路の AMD 動作（v2 では使われない）。
+\ No newline at end of file
++- NVFP4/MXFP8 経路の AMD 動作（v2 では使われない）。
++- RDNA4 native MMA の実用的可用性（dot1-insts / WMMA とも限定的）。
+\ No newline at end of file

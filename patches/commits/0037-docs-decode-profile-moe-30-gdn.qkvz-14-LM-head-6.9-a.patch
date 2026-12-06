@@ -1,0 +1,55 @@
+From fae34f67bb564d4d05d7a8e7cf4380601ee58d53 Mon Sep 17 00:00:00 2001
+From: YASAKANI RDNA4 Dev <dev@yasakani-rdna4.local>
+Date: Sun, 6 Dec 2026 12:56:30 +0900
+Subject: [PATCH 37/61] docs: decode profile - moe 30%, gdn.qkvz 14%, LM head
+ 6.9%, and a 23% inter-kernel gap; CUDA graph is counterproductive
+
+---
+ WORKLOG.md | 37 +++++++++++++++++++++++++++++++++++++
+ 1 file changed, 37 insertions(+)
+
+diff --git a/WORKLOG.md b/WORKLOG.md
+index a3bc5ca..d00ae52 100644
+--- a/WORKLOG.md
++++ b/WORKLOG.md
+@@ -1114,3 +1114,40 @@ HuggingFace から `qwen4-35b-a3b-speed-light-12gb-v2.yskn`（11,641,580,288 B
+ 1. `--profile`（`profile_decode`）で decode のカーネル別内訳を取得し、31% の差の原因を特定。
+ 2. その結果に基づき decode を最適化（DFlash2 修復を含む）。
+ 3. prefill は LNORD デコード再設計が必要（2.96倍は設定変更では不可能と判明済み）。
++
++## 29. decode のカーネル別内訳（16GB v2）
++
++`--profile`（profile_decode、16ステップ平均）の結果。wall 25.091 ms → 39.9 tok/s。
++
++| 段階 | us/call | ms/tok | 比率 |
++|---|---|---|---|
++| **moe.w13+w2 (x40)** | 188.43 | **7.537** | **30.0%** |
++| gdn.qkvz+ab (x30) | 119.10 | 3.573 | 14.2% |
++| HC_pre 1-KRN (x80) | 37.67 | 3.013 | 12.0% |
++| gdn.out+HC 1K (x30) | 71.62 | 2.149 | 8.6% |
++| **LM Head+Argmax 1020 (x1)** | **1737.91** | **1.738** | **6.9%** |
++| qsa.qkv_idx (x10) | 79.52 | 0.795 | 3.2% |
++| qsa.o+HC 1K (x10) | 21.74 | 0.217 | 0.9% |
++| gdn.state128 / conv / norm_gate | — | 0.147 | 0.7% |
++| moe.router (x40) | 1.83 | 0.073 | 0.3% |
++| Final HC | 10.31 | 0.010 | 0.0% |
++| **合計（カーネル）** | | **19.301** | |
++| **実測 wall** | | **25.091** | **隙間 5.79 ms（23%）** |
++
++### 重要な観察
++1. **moe.w13+w2 が 30%**（1トークンあたり 188us × 40層）。8エキスパートで約12MB/層を読む計算で
++   実効 64 GB/s → 帯域律速ではなく **LNORD LUT デコード律速**。prefill と同じ構造。
++2. **LM Head+Argmax が 1.738 ms（6.9%）**。視聴語彙 248,320 × 2048 を Q8 で読むと約 508 MB/token
++   → 292 GB/s でほぼ帯域限界。**ヘッドだけで毎トークン 0.5GB 読んでいる**。
++   LNORD 4bit 等にすれば半分になるが、モデル側の形式変更が必要。
++3. **カーネル合計と実測の間に 5.79 ms（23%）の隙間**。起動オーバーヘッド/依存待ち。
++
++### CUDA Graph は逆効果（再検証）
++`--no-graph` を外すと decode 35.10 tok/s（--no-graph 時 37.88）、prefill 12.44 tok/s（捕捉コスト）。
++→ **`--no-graph` が正解**。以前のグラフ失敗は競合/MMA修正前の問題だけではなかった。
++
++### 残る最適化候補（優先順）
++1. **moe.w13+w2（30%）と gdn.qkvz+ab（14%）の LNORD デコード改善** — 最大効果だがカーネル再設計
++2. 5.79ms の隙間の削減（カーネル統合 or 起動方法）
++3. LM Head の量子化強化（モデル形式依存）
++4. DFlash2 修復（受理率0%の原因究明。成功すれば decode は大きく伸びる）

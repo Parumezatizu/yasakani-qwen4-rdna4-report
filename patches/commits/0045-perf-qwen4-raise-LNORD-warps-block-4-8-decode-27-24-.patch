@@ -1,0 +1,62 @@
+From 4591c3a4d8c8e0554b476333ab85e4c28b6ca045 Mon Sep 17 00:00:00 2001
+From: YASAKANI RDNA4 Dev <dev@yasakani-rdna4.local>
+Date: Sun, 6 Dec 2026 13:32:46 +0900
+Subject: [PATCH 45/61] perf(qwen4): raise LNORD warps/block 4->8 - decode +27%
+ (24 tok ctx) / +58% (1371 tok ctx), output bit-identical
+
+---
+ WORKLOG.md                  | 30 ++++++++++++++++++++++++++++++
+ src/qwen4/q4_lnord_dense.cu |  2 +-
+ 2 files changed, 31 insertions(+), 1 deletion(-)
+
+diff --git a/WORKLOG.md b/WORKLOG.md
+index 4f3feab..81512ef 100644
+--- a/WORKLOG.md
++++ b/WORKLOG.md
+@@ -1395,3 +1395,33 @@ decode が大きく落ちる（29.75 → 21.68）のに対し、Strata は 49.6
+ | prefill | 195 tok/s | **356 tok/s（短文脈） / 338（1.4K）** |
+ | decode | 破綻 | **21.7〜37.9 tok/s（文脈長依存）** |
+ | OpenAI 互換 API | なし | `/health` + `/v1/chat/completions` 動作 |
++
++## 37. 【改善】LNORD カーネルの warps/block を 4→8 に増やして decode が大幅改善
++
++### 変更
++`q4_lnord_dense.cu` の `launch_q4_lnord_dense_linear` 内 `constexpr int UW = 4;` → **8**（256 スレッド/ブロック）。
++- 共有メモリ（`s_lut` 4KB×2 + `s_qx_u2[MT][32]` + `s_alpha`）は **UW 非依存**なので、
++  スレッドだけ倍にして warps/SM を 16 → 32 に増やせる（LDS レイテンシを隠せる）。
++- この UW は **T=1（decode）経路にも効く**ため、decode が直接改善する。
++
++### 測定結果（同一プロンプト・同一生成数・出力一致を確認）
++| 条件 | UW=4 | **UW=8** | 改善 |
++|---|---|---|---|
++| decode（24トークン文脈、gen32） | 29.75 tok/s | **37.84 tok/s** | **+27%** |
++| decode（1371トークン文脈、gen32） | 21.68 tok/s | **34.31 tok/s** | **+58%** |
++| prefill（1371トークン） | 338.57 tok/s | **343.19 tok/s** | +1.4% |
++| **出力の一致** | — | **MMA 参照と 32/32 一致** | 正しい |
++
++### Strata との差（1371トークン）
++| 指標 | YASAKANI | Strata | 倍率 |
++|---|---|---|---|
++| prefill | 343.19 | 1055.3 | 3.08倍 |
++| decode | **34.31** | 49.6 | **1.45倍（従来2.3倍から改善）** |
++
++### 示唆
++**並列度（warps/SM）不足が decode の主要因の一つだった**ことが判明。
++同じ考え方を他のカーネル（MoE の prefill/decode、QSA、GDN）にも適用できる可能性がある。
++- MoE の M=1 カーネルは既に 256 スレッド（8 warps）だが、`__launch_bounds__` の
++  第2引数（blocks/SM）に余裕があるか要確認。
++- `k_lnord_dense_tc<K, MT, UW>` の T==1 経路は UW=8 で正しく動くことを確認済み
++  （MT=1 は `k_lnord_dense_tc<...,1,UW>` を使用）。
+diff --git a/src/qwen4/q4_lnord_dense.cu b/src/qwen4/q4_lnord_dense.cu
+index 4ca293e..2d562f8 100644
+--- a/src/qwen4/q4_lnord_dense.cu
++++ b/src/qwen4/q4_lnord_dense.cu
+@@ -1111,7 +1111,7 @@ void launch_q4_lnord_dense_linear_prepped(
+     const int8_t* d_qx, const float* d_alpha, float* y, int N, int Kc, int T,
+     bool add, cudaStream_t s) {
+   const int ntiles = N >> 4;
+-  constexpr int UW = 4;
++  constexpr int UW = 8;  // 256 thr/block: double the warps/SM to hide LNORD LDS latency (shared memory is UW-independent)
+   const bool add_direct = add && (sg_out_opt == nullptr);
+   if (T == 1) {
+     const dim3 g((ntiles + UW - 1) / UW, 1);

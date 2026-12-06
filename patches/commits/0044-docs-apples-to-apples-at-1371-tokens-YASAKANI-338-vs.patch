@@ -1,0 +1,52 @@
+From 4f09aba746aee6bf200d5c8d6988fdf62cf51204 Mon Sep 17 00:00:00 2001
+From: YASAKANI RDNA4 Dev <dev@yasakani-rdna4.local>
+Date: Sun, 6 Dec 2026 13:29:16 +0900
+Subject: [PATCH 44/61] docs: apples-to-apples at 1371 tokens - YASAKANI 338 vs
+ Strata 1055 prefill, 21.7 vs 49.6 decode; correct the earlier short-context
+ decode estimate
+
+---
+ WORKLOG.md | 33 +++++++++++++++++++++++++++++++++
+ 1 file changed, 33 insertions(+)
+
+diff --git a/WORKLOG.md b/WORKLOG.md
+index f7697c7..4f3feab 100644
+--- a/WORKLOG.md
++++ b/WORKLOG.md
+@@ -1362,3 +1362,36 @@ pa_g8 += __dp4a(A[1], xv.x, 0) + __dp4a(A[3], xv.y, 0);   // 行 g+8 の内積
+ - **数値の再現性に関する注意**: decode の tok/s は生成内容に依存して大きく変わる
+   （反復文だとハイブリッドルックアップで速くなる）。**速度比較は必ず同一プロンプト・
+   同一生成数・同一出力で行う必要がある。** 今後は生成トークン列の一致も併記する。
++
++## 36. 同一条件（1371トークン文脈）での厳密比較 — ギャップは以前の推定より大きい
++
++### 測定（プロンプト長 1371/1373 トークン、gen=32、temperature 0）
++| 項目 | YASAKANI (16GB v2) | Strata | 必要倍率 |
++|---|---|---|---|
++| prefill | **338.57 tok/s**（4049 ms） | **1055.3 tok/s**（1301 ms） | **3.1倍** |
++| decode | **21.68 tok/s**（46.12 ms/tok） | **49.6 tok/s**（20.18 ms/tok） | **2.3倍** |
++| VRAM | 15.07 GiB | — | — |
++
++### 重要な訂正
++これまで「decode は 1.3 倍差（37.9 vs 49.6）」と報告してきたが、それは**24トークンの短い文脈**での値だった。
++**1371トークンの実用文脈では 21.68 vs 49.6 で 2.3 倍差**。文脈が長くなると YASAKANI 側の
++decode が大きく落ちる（29.75 → 21.68）のに対し、Strata は 49.6 を維持している。
++→ **以前の「decode は射程内」という評価は誤り。訂正する。**
++
++### 現時点の結論
++- 両指標とも **LNORD のトレリス LUT デコードが律速**（dp4a 化で速度が変わらないことで確認済み）。
++- prefill 3.1 倍・decode 2.3 倍の差は、設定変更やマイクロ最適化では埋まらない。
++- 埋めるには **LNORD デコード経路の再設計**が必要:
++  - LUT 参照のバンク衝突削減（LUT の複製・レイアウト変更）
++  - LUT を 32bit 化して 1 回の参照で 4 バイト得る（LDS 容量とのトレードオフ）
++  - あるいは Strata 方式（LDS へ融合デコード + 16x16x16 WMMA）への書き換え
++- いずれもカーネルの大規模改修で、**動作中の構成を壊すリスク**を伴う。
++
++### 本セッションで達成済みの改善（記録）
++| 項目 | 改善前 | 現在 |
++|---|---|---|
++| 起動 | クラッシュ（T≥16） | 動作 |
++| 品質 | 破綻（無関係文） | 正常（日英コードで確認） |
++| prefill | 195 tok/s | **356 tok/s（短文脈） / 338（1.4K）** |
++| decode | 破綻 | **21.7〜37.9 tok/s（文脈長依存）** |
++| OpenAI 互換 API | なし | `/health` + `/v1/chat/completions` 動作 |

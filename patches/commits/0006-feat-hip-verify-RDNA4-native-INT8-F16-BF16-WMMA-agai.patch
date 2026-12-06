@@ -1,0 +1,392 @@
+From cbfc0b5e6365ebca662d953d38e3ee8b795ef138 Mon Sep 17 00:00:00 2001
+From: YASAKANI RDNA4 Dev <dev@yasakani-rdna4.local>
+Date: Sun, 6 Dec 2026 10:48:10 +0900
+Subject: [PATCH 06/61] feat(hip): verify RDNA4 native INT8/F16/BF16 WMMA
+ against CPU reference
+
+- Fix sw_mma_m16n8k32_s8 to match the proven inline emulation (full unroll + av[16]).
+- Add --prompt-file to qwen4_cli for real-prompt generation.
+- Add diagnostic env switches (YSKN_Q4_QSA_TC, _Q8PREP, _OUTQ8PF, _HCPREPF, _GDNOUTPF,
+  _QSAPREDEC) used to bisect the prefill regression on AMD.
+- Document in WORKLOG: native gfx12 WMMA emits v_wmma_i32_16x16x16_iu8 (verified by
+  device-side disassembly) and matches the CPU reference; earlier launch failures were
+  GPU contention with production Strata, not a kernel bug.
+
+Known open bug: prefill breaks for prompts longer than ~13 tokens on gfx1200.
+---
+ CMakeLists.txt             |   6 +--
+ WORKLOG.md                 | 104 ++++++++++++++++++++++++++++++++++++-
+ src/hip/compat/sw_mma.h    |  65 +++++++++++------------
+ src/qwen4/engine_qwen4.cpp |  28 +++++++---
+ src/qwen4/q4_qsa_rotg4.cu  |   7 ++-
+ src/qwen4/qwen4_cli.cpp    |  15 ++++--
+ 6 files changed, 176 insertions(+), 49 deletions(-)
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 5300d0e..36c16e1 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -186,7 +186,7 @@ if(YSKN_WITH_QWEN4)
+       POSITION_INDEPENDENT_CODE ON
+     )
+     target_include_directories(q4_core BEFORE PUBLIC src/hip/compat src/qwen4 include third_party)
+-    target_compile_definitions(q4_core PRIVATE NOMINMAX _CRT_SECURE_NO_WARNINGS __HIP_PLATFORM_AMD__=1 YSKN_HIP=1)
++    target_compile_definitions(q4_core PRIVATE NOMINMAX _CRT_SECURE_NO_WARNINGS __HIP_PLATFORM_AMD__=1 YSKN_HIP=1 YSKN_HIP_RDNA4=1)
+     set_source_files_properties(${YSKN_Q4_CORE_SRCS} PROPERTIES
+       LANGUAGE CXX
+       COMPILE_OPTIONS "-x;hip;--rocm-path=${ROCM_ROOT};--rocm-device-lib-path=${YSKN_Q4_ROCM_DEVLIB};-include;${CMAKE_SOURCE_DIR}/src/hip/compat/cuda_runtime.h;-O3;-ffp-contract=off;-Wno-unused-result;${YSKN_Q4_HIP_FLAGS}"
+@@ -195,7 +195,7 @@ if(YSKN_WITH_QWEN4)
+     target_link_libraries(q4_core PUBLIC amdhip64)
+ 
+     add_library(yskn_qwen4 SHARED src/qwen4/qwen4_capi.cpp $<TARGET_OBJECTS:q4_core>)
+-    target_compile_definitions(yskn_qwen4 PRIVATE YSKN_Q4_BUILD NOMINMAX _CRT_SECURE_NO_WARNINGS __HIP_PLATFORM_AMD__=1 YSKN_HIP=1)
++    target_compile_definitions(yskn_qwen4 PRIVATE YSKN_Q4_BUILD NOMINMAX _CRT_SECURE_NO_WARNINGS __HIP_PLATFORM_AMD__=1 YSKN_HIP=1 YSKN_HIP_RDNA4=1)
+     target_include_directories(yskn_qwen4 BEFORE PRIVATE src/hip/compat src/qwen4 include third_party)
+     set_source_files_properties(src/qwen4/qwen4_capi.cpp PROPERTIES
+       LANGUAGE CXX
+@@ -213,7 +213,7 @@ if(YSKN_WITH_QWEN4)
+ 
+     if(YSKN_QWEN4_CLI)
+       add_executable(qwen4_cli src/qwen4/qwen4_cli.cpp $<TARGET_OBJECTS:q4_core>)
+-      target_compile_definitions(qwen4_cli PRIVATE NOMINMAX _CRT_SECURE_NO_WARNINGS __HIP_PLATFORM_AMD__=1 YSKN_HIP=1)
++      target_compile_definitions(qwen4_cli PRIVATE NOMINMAX _CRT_SECURE_NO_WARNINGS __HIP_PLATFORM_AMD__=1 YSKN_HIP=1 YSKN_HIP_RDNA4=1)
+       target_include_directories(qwen4_cli BEFORE PRIVATE src/hip/compat src/qwen4 include third_party)
+       set_source_files_properties(src/qwen4/qwen4_cli.cpp PROPERTIES
+         LANGUAGE CXX
+diff --git a/WORKLOG.md b/WORKLOG.md
+index 2228aa5..88b00d7 100644
+--- a/WORKLOG.md
++++ b/WORKLOG.md
+@@ -120,4 +120,106 @@
+ - CUDA Graph の AMD での動作（現状は失敗）。
+ - DFlash2 / PLE offload の AMD での動作（未検証）。
+ - NVFP4/MXFP8 経路の AMD 動作（v2 では使われない）。
+-- RDNA4 native MMA の実用的可用性（dot1-insts / WMMA とも限定的）。
+\ No newline at end of file
++- RDNA4 native MMA の実用的可用性（dot1-insts / WMMA とも限定的）。
++---
++
++## 10. ネイティブ WMMA 検証と T≥14 プリフィル破綻の切り分け（2026-12-06 後半）
++
++### 10.1 前提の訂正：RDNA4 ネイティブ WMMA は実装可能だった
++上流 v0.6.5 のベースコミット（491a61c）に `src/hip/rdna4/` が**既に存在**していた。
++`rdna4_helpers.cuh` に gfx12 ネイティブ WMMA（`__builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12` /
++`..._f32_16x16x16_f16_w32_gfx12`）と PTX フラグメント変換（`mma_s8s8_wmma`）が実装済み。
++前セッションの「ソフトウェアエミュレーションが唯一の選択肢」という結論は**誤り**。ユーザー指摘が正しかった。
++
++確認した事実:
++- `--offload-arch=gfx1200` で `__gfx1200__` が自動定義される。
++- INT8 WMMA / sudot4 / FP16 WMMA の各ビルトインは本ツールチェーン（ROCm 7.14 clang）でコンパイル可能。
++- **逆アセンブル（デバイス側 AMDGPU asm、`--cuda-device-only -S`）で実際に命令が出ることを確認**:
++  ```
++  v_wmma_i32_16x16x16_iu8 v[18:25], v[26:27], v[30:31], 0        neg_lo:[1,1,0]
++  v_wmma_i32_16x16x16_iu8 v[18:25], v[28:29], v[32:33], v[18:25]  neg_lo:[1,1,0]
++  ```
++  （`mma_s8s8_wmma` の k=0..15 / k=16..31 の2回発行と一致。`neg_lo:[1,1,0]` = 両オペランド符号付き i8）
++
++### 10.2 単体テスト（CPU 参照）— 全 MMA が数値的に正しいことを確定
++| 対象 | 結果 |
++|---|---|
++| `__builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12` 直接（16x16x16 i8→i32） | **PASS**（256要素一致） |
++| `mma_s8s8_wmma`（PTXフラグメント→WMMA→PTX 変換込み、m16n8k32） | **PASS**（3回累積） |
++| `sw_mma_m16n8k16_f16` | **PASS** |
++| `sw_mma_m16n8k16_bf16` | **PASS** |
++| `sw_mma_m16n8k32_s8`（inline 版と同一実装へ修正後） | 参照一致 |
++
++**テスト作成時の失敗と教訓**: 当初 `mma_s8s8_wmma` が FAIL したが、原因はテスト側のバグだった。
++`(unsigned)(signed char)x << (8*byte)` が符号拡張で上位バイトを汚染していた。バイトを 0xFF マスクして解決。
++→ 「変換層にバグがある」という中間結論は誤り。**推測で本体を直す前にテストを疑うべきだった。**
++
++### 10.3 エンジン統合と実機動作
++- CMakeLists.txt: `q4_core` / `yskn_qwen4` / `qwen4_cli` に `YSKN_HIP_RDNA4=1` を追加。
++- `lno_mma_s8` / `dt_lno_mma_s8` / `lnod_mma_s8` に gfx12 ネイティブ分岐を追加
++  （インクルードは `src/qwen4/` から `"../hip/rdna4/rdna4_helpers.cuh"`。CMake の
++  `target_include_directories(... BEFORE PUBLIC ...)` が OBJECT ライブラリで ninja に反映されず、
++  相対パスで解決した）。
++- **Strata 停止（GPU 独占）状態での実測**: ロード **32.67 秒**（競合時 108〜113 秒）、8 トークン生成成功、クラッシュなし。
++- **結論: 以前の `unspecified launch failure` は GPU リソース競合が原因**（Strata が VRAM を占有したまま
++  YASAKANI が 15.04GiB + PLE 9.83GiB を要求していた）。コードのバグではなかった。
++
++### 10.4 トークナイザー取得とチャットテンプレートの重要性
++HuggingFace `yasakani-dev/Qwen4-35B-A3B-YASAKANI` から**必要なファイルのみ**取得（重みは取得せず）:
++`tiktoken.model`(4.8MB), `tokenization_qwen4.py`, `encoding_qwen4.py`, `tokenizer_config.json`,
++`config.json`, `generation_config.json` → `/home/parumezatizu/else/yasakani-rdna4/tokenizer_files/`
++- ベース 248044 + 特殊 33 = 語彙 248077。`tiktoken.Encoding(mergeable_ranks=..., special_tokens=...)` で構築。
++- `<|im_start|>`=248045, `<|im_end|>`=248046。**BOS ではない**。
++- **生テキストを与えると出力が破綻する**。正しいチャットテンプレート
++  `<|im_start|>user\n{text}<|im_end|>\n<|im_start|>assistant\n` を与えると正常:
++  - "The capital of Japan is" → `...The capital of Japan is **Tokyo**.\n\nLocated on the eastern coast`
++  - "日本の首都はどこですか？" → 思考の上で「The capital of Japan is Tokyo」＋首都機能移転法(1991)に言及（高品質）
++  - "Write a Python function" → 「...that's extremely vague. I should ask for clarification...」（正常）
++- 検証スクリプト: `chat_roundtrip.py`, `gen_roundtrip.py`（プロンプト生成→scp→実行→デコード）
++
++### 10.5 未解決の重大バグ: プロンプト長が約14以上でプリフィルが破綻
++症状: 文脈が実質無視され、無関係な記憶文（英語の四択問題、独語の風車の説明、`““”“”` の繰り返し等）を生成。
++
++再現（同一チャットテンプレート、`--kv-rotg4 --no-graph --max-ctx 512`）:
++| プロンプト | トークン数 | 結果 |
++|---|---|---|
++| "Write a Python function" | 11 | 正常 |
++| "The capital of Japan is" | 13 | 正常（Tokyo） |
++| "The capital of Japan is Tokyo today" | 15 | 破綻（改行24個） |
++| "The capital of Japan is Tokyo today and" | 16 | 破綻（英語四択問題） |
++| "Write a Python function that returns the sum of a list of integers." | 22 | 破綻（LIMRA 生命保険調査の文章） |
++
++**境界は 13 と 15 の間**（当初 `T>=16` と推定したが、T=15 も破綻するため訂正）。
++
++切り分けで**除外済み**（いずれも出力が変化しない、または正常のまま）:
++- ネイティブ WMMA かソフトウェアか（両方で破綻。ソフト版は `ein:““”“”...`）
++- `sw_mma` の s8/f16/bf16 の数値（すべて CPU 参照一致）
++- `k_qsa_attn_prefill_tc`（`YSKN_Q4_QSA_TC=0` で無変化）
++- `run_linear` の T≥16 Q8 prepped（`YSKN_Q4_Q8PREP=0` で無変化）
++- `run_out_hc_combine` の T≥16 Q8 prepped（`YSKN_Q4_OUTQ8PF=0` で無変化）
++- GDN 出力 T≥16 prepped（`YSKN_Q4_GDNOUTPF=0` で無変化）
++- QSA predec（`YSKN_Q4_QSAPREDEC=0` で無変化）
++- PLE ハイブリッドルックアップ（`YSKN_Q4_HYBRID_LOOKUP=0` で無変化。ただしバナー表示は未確認）
++- KV キャッシュ種別（`--kv-bf16` でも破綻、内容は変わる）
++
++**影響あり**: `YSKN_Q4_HCPREPF=0`（HC pre prefill 経路を無効化）でのみ出力が変化（英語四択→独語風車）。
++ただし代替経路も破綻するため単独原因ではない。
++
++診断用スイッチ（既定は有効、`0` で無効化。恒久化するかは要判断）:
++`YSKN_Q4_QSA_TC`, `YSKN_Q4_Q8PREP`, `YSKN_Q4_OUTQ8PF`, `YSKN_Q4_HCPREPF`, `YSKN_Q4_GDNOUTPF`, `YSKN_Q4_QSAPREDEC`
++実装箇所: `src/qwen4/engine_qwen4.cpp`（`q4_env_flag` ヘルパ）, `src/qwen4/q4_qsa_rotg4.cu`
++
++### 10.6 次にやるべきこと
++1. 境界が 13/14/15 のどこかを確定（T=14 を試す）。`kTmax` の値と、13→15 で変わる分岐を再点検。
++   （`T>=16` 以外の閾値、`QSA_SPLITS_PREFILL`、`pos_+T`、PLE staging 等）
++2. プリフィルを 1 トークンずつ `decode_one` に分解した場合に正常か確認 → プリフィル専用カーネルの特定。
++3. `launch_q4_hc_pre_prefill` と LNORD prepped 系（`launch_q4_lnord_dense_linear_prepped`）の
++   実装を AMD 向けに精査。HC=Q8 構成で実際にどの dtype 分岐に入っているかをログ出力で確認。
++4. 上記修正後、日本語・英語・コード生成の品質検証 → DFlash2 → 長文脈 → 正式ベンチマーク。
++5. 12GB v2 モデル（`qwen4-35b-a3b-speed-light-12gb-v2.yskn`, 11.6GB）の評価も候補。
++
++### 10.7 本番環境
++- 作業中 Strata はユーザーが停止。検証終了後に `manage.ps1 start` で復帰させ、
++  `status` = HTTP 200 / `/health` = 200 を確認済み。
++- **GPU を奪い合うと必ず `unspecified launch failure` になる**。以後、エンジン実機テストは
++  Strata 停止（独占）状態でのみ実施する。
+diff --git a/src/hip/compat/sw_mma.h b/src/hip/compat/sw_mma.h
+index 5302059..e9807d7 100644
+--- a/src/hip/compat/sw_mma.h
++++ b/src/hip/compat/sw_mma.h
+@@ -37,49 +37,44 @@ __device__ __forceinline__ void sw_mma_m16n8k32_s8(int* d, const unsigned* a, ui
+   const int g = lane >> 2;   // groupID 0..7
+   const int t = lane & 3;    // threadID_in_group 0..3
+ 
+-  // Compute d0..d3 for this lane.
+-  // Fragment layout: a[0]=A[g][4t..4t+3], a[1]=A[g+8][4t..4t+3], a[2]=A[g][16+4t..19+4t], a[3]=A[g+8][16+4t..19+4t]
+-  //                  b.x=B[4t..4t+3][g], b.y=B[16+4t..19+4t][g]
+-  // d0 = D[g][2t]     = sum_k A[g][k] * B[k][2t]
+-  // d1 = D[g][2t+1]   = sum_k A[g][k] * B[k][2t+1]
+-  // d2 = D[g+8][2t]   = sum_k A[g+8][k] * B[k][2t]
+-  // d3 = D[g+8][2t+1] = sum_k A[g+8][k] * B[k][2t+1]
+-  int acc0=0, acc1=0, acc2=0, acc3=0;
+-
+-  #pragma unroll 1
++  // Pre-extract A bytes into a local array (matches the proven inline version in q4_moe_lnord.cu).
++  int av[16];
++  av[0]  = (int)(int8_t)(a[0] >>  0); av[1]  = (int)(int8_t)(a[0] >>  8);
++  av[2]  = (int)(int8_t)(a[0] >> 16); av[3]  = (int)(int8_t)(a[0] >> 24);
++  av[4]  = (int)(int8_t)(a[1] >>  0); av[5]  = (int)(int8_t)(a[1] >>  8);
++  av[6]  = (int)(int8_t)(a[1] >> 16); av[7]  = (int)(int8_t)(a[1] >> 24);
++  av[8]  = (int)(int8_t)(a[2] >>  0); av[9]  = (int)(int8_t)(a[2] >>  8);
++  av[10] = (int)(int8_t)(a[2] >> 16); av[11] = (int)(int8_t)(a[2] >> 24);
++  av[12] = (int)(int8_t)(a[3] >>  0); av[13] = (int)(int8_t)(a[3] >>  8);
++  av[14] = (int)(int8_t)(a[3] >> 16); av[15] = (int)(int8_t)(a[3] >> 24);
++
++  int acc0 = 0, acc1 = 0, acc2 = 0, acc3 = 0;
++  #pragma unroll
+   for (int k = 0; k < 32; ++k) {
+-    const int klo = k & 15;       // position within 16-wide half
+-    const int khi = k >> 4;       // 0 for k<16, 1 for k>=16
+-    const int kbyte = klo & 3;    // byte index within the b32 register
+-
+-    // A[g][k]: from lane (g*4 + (klo>>2)), register a0 (khi=0) or a2 (khi=1), byte kbyte.
+-    const int a_src = (g << 2) + (klo >> 2);
+-    const unsigned a_reg_g  = khi ? a[2] : a[0];   // row g
+-    const unsigned a_reg_g8 = khi ? a[3] : a[1];   // row g+8
+-    const int a_val_g  = (int)(int8_t)(a_reg_g  >> (8 * kbyte));
+-    const int a_val_g8 = (int)(int8_t)(a_reg_g8 >> (8 * kbyte));
+-
+-    // B[k][2t]: from lane ((2t)*4 + (klo>>2)), register b.x (khi=0) or b.y (khi=1), byte kbyte.
+-    // B[k][2t+1]: from lane ((2t+1)*4 + (klo>>2)), same registers.
+-    const int b_lane0 = ((2*t) << 2) + (klo >> 2);     // lane holding B[*][2t]
+-    const int b_lane1 = ((2*t+1) << 2) + (klo >> 2);   // lane holding B[*][2t+1]
+-
+-    // Broadcast b.x and b.y from the source lanes; select b0 vs b1 by khi.
+-    const unsigned bx0 = __shfl_sync(0xffffffffu, b.x, b_lane0 & 31);
+-    const unsigned by0 = __shfl_sync(0xffffffffu, b.y, b_lane0 & 31);
+-    const unsigned bx1 = __shfl_sync(0xffffffffu, b.x, b_lane1 & 31);
+-    const unsigned by1 = __shfl_sync(0xffffffffu, b.y, b_lane1 & 31);
++    const int klo = k & 15;
++    const int khi = k >> 4;
++    const int a_byte = klo & 3;
++    const int a_reg_g   = khi ? 2 : 0;
++    const int a_reg_g8  = khi ? 3 : 1;
++    const int a_val_g   = av[a_reg_g * 4 + a_byte];
++    const int a_val_g8  = av[a_reg_g8 * 4 + a_byte];
++    const int b_lane0 = (2*t)     << 2;
++    const int b_lane1 = (2*t + 1) << 2;
++    const int bsrc0 = b_lane0 + (klo >> 2);
++    const int bsrc1 = b_lane1 + (klo >> 2);
++    const unsigned bx0 = __shfl_sync(0xffffffffu, b.x, bsrc0 & 31);
++    const unsigned by0 = __shfl_sync(0xffffffffu, b.y, bsrc0 & 31);
++    const unsigned bx1 = __shfl_sync(0xffffffffu, b.x, bsrc1 & 31);
++    const unsigned by1 = __shfl_sync(0xffffffffu, b.y, bsrc1 & 31);
+     const unsigned bsel0 = khi ? by0 : bx0;
+     const unsigned bsel1 = khi ? by1 : bx1;
+-    const int b_val_0 = (int)(int8_t)(bsel0 >> (8 * kbyte));
+-    const int b_val_1 = (int)(int8_t)(bsel1 >> (8 * kbyte));
+-
++    const int b_val_0 = (int)(int8_t)(bsel0 >> (8 * a_byte));
++    const int b_val_1 = (int)(int8_t)(bsel1 >> (8 * a_byte));
+     acc0 += a_val_g  * b_val_0;
+     acc1 += a_val_g  * b_val_1;
+     acc2 += a_val_g8 * b_val_0;
+     acc3 += a_val_g8 * b_val_1;
+   }
+-
+   d[0] += acc0;
+   d[1] += acc1;
+   d[2] += acc2;
+diff --git a/src/qwen4/engine_qwen4.cpp b/src/qwen4/engine_qwen4.cpp
+index a1f8a46..427b979 100644
+--- a/src/qwen4/engine_qwen4.cpp
++++ b/src/qwen4/engine_qwen4.cpp
+@@ -1038,6 +1038,11 @@ void EngineQwen4::stage_ple_mmap_async(const int32_t* ids, int T) {
+   ple_stage_busy_ = true;
+ }
+ 
++static bool q4_env_flag(const char* name) {
++  const char* e = std::getenv(name);
++  return !(e != nullptr && e[0] == '0');
++}
++
+ void EngineQwen4::run_linear(const Q4Weight& w, const float* x, const __half* x_h, float* y, int T, bool use_pdl,
+                              bool lnord_pre_rotated) {
+   if (is_lnord_dtype(w.dtype)) {
+@@ -1081,7 +1086,9 @@ void EngineQwen4::run_linear(const Q4Weight& w, const float* x, const __half* x_
+     launch_q4_linear_tc_m8(w, x, nullptr, nullptr, nullptr, y, T, st_, false);
+     return;
+   }
+-  if (T >= 16 && w.dtype == DT_Q8_32 && (w.cols & 63) == 0 && w.cols <= 4096) {
++  // Diagnostic switch: YSKN_Q4_Q8PREP=0 disables the T>=16 pre-quantized Q8 dense path.
++  static const bool q8prep_env_on = q4_env_flag("YSKN_Q4_Q8PREP");
++  if (T >= 16 && q8prep_env_on && w.dtype == DT_Q8_32 && (w.cols & 63) == 0 && w.cols <= 4096) {
+     launch_q4_quant_q8_prefill(x, d_q8_qx_tmp_, d_q8_xsc_tmp_, T, w.cols, st_);
+     launch_q4_linear_q8_prepped(w, d_q8_qx_tmp_, d_q8_xsc_tmp_, y, T, st_, false);
+     return;
+@@ -1123,7 +1130,9 @@ void EngineQwen4::run_hc_pre(const Q4Weight& down, const Q4Weight* inj_opt, cons
+                        Hn, Hn_h, x_out, x_h_out, inj_out, T, /*single_kernel_m1=*/false, use_pdl, st_), "hc_pre_mxfp8");
+     return;
+   }
+-  if (T >= 16) {
++  // Diagnostic switch: YSKN_Q4_HCPREPF=0 disables the T>=16 HC pre prefill path.
++  static const bool hcprepf_env_on = q4_env_flag("YSKN_Q4_HCPREPF");
++  if (T >= 16 && hcprepf_env_on) {
+     if ((down.dtype == DT_NVFP4 && up.dtype == DT_NVFP4 && Hn_h != nullptr) ||
+         (down.dtype == DT_Q8_32 && up.dtype == DT_Q8_32 && Hn_qx != nullptr && Hn_xsc != nullptr)) {
+       launch_q4_hc_pre_prefill(down, inj_opt, up, Hn, Hn_h, Hn_qx, Hn_xsc,
+@@ -1207,7 +1216,8 @@ void EngineQwen4::run_out_hc_combine(const Q4Weight& w_out, const float* act_f32
+     launch_q4_linear_tc_m8(w_out, act_f32, nullptr, dt_ws_.d_qx_tmp, dt_ws_.d_xsc_tmp, d_y_, T, st_, false);
+   } else if (T <= 8 && w_out.dtype == DT_Q8_32 && act_prepped) {
+     ck(q4_dense_gemv_q8(as_q8_view(w_out), dt_ws_.d_qx_tmp, dt_ws_.d_xsc_tmp, d_y_, T, use_pdl, st_), "out_gemv_q8_prep");
+-  } else if (T >= 16 && w_out.dtype == DT_Q8_32 && act_prepped && (w_out.cols & 63) == 0) {
++  } else if (T >= 16 && q4_env_flag("YSKN_Q4_OUTQ8PF") && w_out.dtype == DT_Q8_32 && act_prepped &&
++             (w_out.cols & 63) == 0) {
+     launch_q4_linear_q8_prepped(w_out, d_q8_qx_tmp_, d_q8_xsc_tmp_, d_y_, T, st_, false);
+   } else if (T == 1 && w_out.dtype == DT_NVFP4 && act_h && w_out.cols == 4096) {
+     ck(q4_dense_gemv_nvfp4(as_nvfp4_view(w_out), act_h, d_y_, 1, use_pdl, st_), "out_gemv_nvfp4");
+@@ -1354,7 +1364,7 @@ void EngineQwen4::forward_tokens(int T, bool need_logits, std::vector<LayerCheck
+         launch_q4_gdn_norm_gate_lnord_rot(d_gcore_, d_qkvz_, lw.gdn_norm, lw.gdn_out.sg_in,
+                                           dt_ws_.d_lno_qx, dt_ws_.d_lno_alpha, T, eps_, st_);
+         run_out_hc_combine(lw.gdn_out, d_gout_, nullptr, attn_hc_desc, T, use_pdl_lin, /*act_prepped=*/true);
+-      } else if (T >= 16 && is_lnord_dtype(lw.gdn_out.dtype) && lw.gdn_out.sg_in != nullptr && lw.gdn_out.sg_out != nullptr) {
++      } else if (T >= 16 && q4_env_flag("YSKN_Q4_GDNOUTPF") && is_lnord_dtype(lw.gdn_out.dtype) && lw.gdn_out.sg_in != nullptr && lw.gdn_out.sg_out != nullptr) {
+         if (pf_prof) g_pf_prof.mark_a(PrefillProf::P_GDN_NORM, st_);
+         launch_q4_gdn_norm_gate_lnord_rot(d_gcore_, d_qkvz_, lw.gdn_norm, lw.gdn_out.sg_in,
+                                           d_lnord_qx_, d_lnord_al_, T, eps_, st_);
+@@ -1367,7 +1377,7 @@ void EngineQwen4::forward_tokens(int T, bool need_logits, std::vector<LayerCheck
+         launch_q4_gdn_norm_gate_q8(d_gcore_, d_qkvz_, lw.gdn_norm,
+                                    dt_ws_.d_qx_tmp, dt_ws_.d_xsc_tmp, T, eps_, st_);
+         run_out_hc_combine(lw.gdn_out, d_gout_, nullptr, attn_hc_desc, T, use_pdl_lin, /*act_prepped=*/true);
+-      } else if (T >= 16 && lw.gdn_out.dtype == DT_Q8_32) {
++      } else if (T >= 16 && q4_env_flag("YSKN_Q4_GDNOUTPF") && lw.gdn_out.dtype == DT_Q8_32) {
+         if (pf_prof) g_pf_prof.mark_a(PrefillProf::P_GDN_NORM, st_);
+         launch_q4_gdn_norm_gate_q8(d_gcore_, d_qkvz_, lw.gdn_norm,
+                                    d_q8_qx_tmp_, d_q8_xsc_tmp_, T, eps_, st_);
+@@ -1416,7 +1426,13 @@ void EngineQwen4::forward_tokens(int T, bool need_logits, std::vector<LayerCheck
+         if (pf_prof) g_pf_prof.mark_b(st_);
+       }
+       if (pf_prof) g_pf_prof.mark_a(PrefillProf::P_QSA_ATTN, st_);
+-      const bool use_qsa_predec = (T >= 16 && lw.rotg4.enabled && (pos_ + T) <= 16384);
++      // Diagnostic switch: YSKN_Q4_QSAPREDEC=0 disables the T>=16 RotG4 pre-dequant attention path.
++      static const bool qsa_predec_env_on = [] {
++        const char* e = std::getenv("YSKN_Q4_QSAPREDEC");
++        return !(e != nullptr && e[0] == '0');
++      }();
++      const bool use_qsa_predec =
++          (T >= 16 && qsa_predec_env_on && lw.rotg4.enabled && (pos_ + T) <= 16384);
+       launch_q4_qsa_attn(d_qsa_q_, d_qsa_gate_, lw.k_bf16, lw.v_bf16, lw.rotg4,
+                          sparse_now ? d_sel_idx_ : nullptr, d_pos0_, T, max_ctx_,
+                          d_qsa_pm_, d_qsa_pl_, d_qsa_po_, d_qsa_out_, d_qsa_out_h_, st_,
+diff --git a/src/qwen4/q4_qsa_rotg4.cu b/src/qwen4/q4_qsa_rotg4.cu
+index 27835db..860fe7a 100644
+--- a/src/qwen4/q4_qsa_rotg4.cu
++++ b/src/qwen4/q4_qsa_rotg4.cu
+@@ -1172,7 +1172,12 @@ void launch_q4_qsa_attn(
+     float* part_m, float* part_l, float* part_o,
+     float* out4096, __half* out4096_h, cudaStream_t s,
+     uint16_t* k_dec_scratch, uint16_t* v_dec_scratch, int host_ctx_len) {
+-  if (T >= 16) {
++  // Diagnostic switch: YSKN_Q4_QSA_TC=0 makes T>=16 use the small-T attention path instead.
++  static const bool qsa_tc_on = [] {
++    const char* e = std::getenv("YSKN_Q4_QSA_TC");
++    return !(e != nullptr && e[0] == '0');
++  }();
++  if (T >= 16 && qsa_tc_on) {
+     if (rotg4.enabled && k_dec_scratch && v_dec_scratch && host_ctx_len > 0) {
+       k_qsa_rotg4_decode_all_kv<<<dim3(2, (host_ctx_len + 3) / 4), 128, 0, s>>>(
+           rotg4, max_ctx, host_ctx_len, k_dec_scratch, v_dec_scratch);
+diff --git a/src/qwen4/qwen4_cli.cpp b/src/qwen4/qwen4_cli.cpp
+index 22953de..3a22e3e 100644
+--- a/src/qwen4/qwen4_cli.cpp
++++ b/src/qwen4/qwen4_cli.cpp
+@@ -17,7 +17,7 @@ using namespace yskn_q4;
+ int main(int argc, char** argv) {
+   std::setvbuf(stdout, nullptr, _IONBF, 0);
+   std::setvbuf(stderr, nullptr, _IONBF, 0);
+-  std::string model_path, ple_path, ref_json, dflash2_path, dflash_prompt_json, dump_logits_path;
++  std::string model_path, ple_path, ref_json, dflash2_path, dflash_prompt_json, dump_logits_path, prompt_file;
+   int max_ctx = 32768;
+   bool use_rotg4 = true;
+   bool use_graph = true;
+@@ -48,6 +48,7 @@ int main(int argc, char** argv) {
+     else if (a == "--bench-prompt" && i + 1 < argc) bench_prompt = std::stoi(argv[++i]);
+     else if (a == "--gen" && i + 1 < argc) do_gen = std::stoi(argv[++i]);
+     else if (a == "--dump-logits" && i + 1 < argc) dump_logits_path = argv[++i];
++    else if (a == "--prompt-file" && i + 1 < argc) prompt_file = argv[++i];
+   }
+   if (model_path.empty() || ple_path.empty()) {
+     std::fprintf(stderr, "Usage: qwen4_cli --model <file.yq4> --ple <file.ple8|.ple4> [--dflash2 <file.yskn>] [--max-ctx 32768] [--kv-bf16|--kv-rotg4] [--verify-ref ref_dump.json] [--bench 128] [--bench-prompt 512]\n");
+@@ -250,9 +251,17 @@ int main(int argc, char** argv) {
+         eng.profile_verify_m8(16);
+       }
+     } else if (do_gen > 0) {
+-      // Simple generation smoke test: prefill a short prompt, then greedily decode do_gen tokens.
++      // Simple generation smoke test: prefill a prompt, then greedily decode do_gen tokens.
+       eng.reset();
+-      std::vector<int32_t> prompt = {248045, 1, 2, 3, 4, 5};
++      std::vector<int32_t> prompt;
++      if (!prompt_file.empty()) {
++        std::ifstream pf(prompt_file);
++        auto pj = nlohmann::json::parse(pf);
++        prompt = pj.at("prompt_ids").get<std::vector<int32_t>>();
++        std::printf("  loaded %zu tokens from %s\n", prompt.size(), prompt_file.c_str());
++      } else {
++        prompt = {248045, 1, 2, 3, 4, 5};
++      }
+       std::printf("\n=== Generation smoke test (%d tokens) ===\n", do_gen);
+       int32_t tok = eng.prefill(prompt);
+       std::printf("  frontier=%d\n", tok);

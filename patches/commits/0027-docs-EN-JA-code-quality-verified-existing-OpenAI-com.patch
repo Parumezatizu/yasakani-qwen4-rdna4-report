@@ -1,0 +1,47 @@
+From 4edba76b5a4f2a6b74cd38a0aab7026d0c9abce9 Mon Sep 17 00:00:00 2001
+From: YASAKANI RDNA4 Dev <dev@yasakani-rdna4.local>
+Date: Sun, 6 Dec 2026 12:11:35 +0900
+Subject: [PATCH 27/61] docs: EN/JA/code quality verified; existing
+ OpenAI-compatible server found; 16GB GPU cannot host Strata and YASAKANI
+ together
+
+---
+ WORKLOG.md | 28 ++++++++++++++++++++++++++++
+ 1 file changed, 28 insertions(+)
+
+diff --git a/WORKLOG.md b/WORKLOG.md
+index bcd1976..9038d3d 100644
+--- a/WORKLOG.md
++++ b/WORKLOG.md
+@@ -782,3 +782,31 @@ decode は約 33 tok/s で一定。VRAM は 15.05〜15.07 GiB でほぼ変化な
+ 4. OpenAI 互換 API としての導入
+ 5. Strata との正式比較（同一プロンプト・同一条件）
+ 6. 壊れたカーネルの修正による prefill 性能回復（将来課題）
++
++## 21. 品質検証の結果と、API 導入の見通し・制約
++
++### 品質検証（修正後）
++| 種別 | プロンプト | 結果 |
++|---|---|---|
++| 英語（24tok） | "Please explain in three sentences what a transformer neural network is..." | 要求を正確に把握（3文制約も認識）。良好 |
++| 日本語（25tok） | 「富士山の高さは何メートルですか。また、世界遺産に登録された年も教えてください。」 | `"富士山の高さは何メートルですか。" (How many meters is Mount Fuji's height?)` と正しく理解。良好 |
++| コード（22tok） | "Write a Python function that returns the sum of a list of integers." | `The user wants a Python function that sums a list of integers...` 要求を正確に把握。良好 |
++
++日本語・英語・コードのいずれも**内容理解は正常**。
++
++### API 導入の見通し
++- **OpenAI 互換サーバーは既存**: `python/yasakani/server.py`（CLI は `yasakani serve`）。
++  `/health` を持ち、`--parallel N` も可能。README に記載あり（バージョン 0.5.0）。
++- C++ 側は `yskn_qwen4.dll` の C API（`qwen4_capi.cpp`）があり、Python から ctypes 経由で利用可能。
++
++### 【重要】GPU 容量の制約
++YASAKANI は VRAM を **15.07 GiB** 使用する。RX 9060 XT の総 VRAM は 15.92 GiB。
++**Strata と YASAKANI を同時に動かすことは不可能**。
++→ 比較は「Strata 停止 → YASAKANI 起動・測定 → YASAKANI 停止 → Strata 復帰」の
++   逐次実行が必須。本番 API（port 18095）と YASAKANI API はポートを分ける
++   （例: 18096）が、同時稼働はできない。
++
++### 次ラウンド
++1. `yasakani serve` を port 18096 で起動し、`/health` と `/v1/chat/completions` を検証。
++2. 同一プロンプトで YASAKANI と Strata の応答品質・速度を逐次比較。
++3. 比較表を WORKLOG に記録し、導入の最終判断材料とする。

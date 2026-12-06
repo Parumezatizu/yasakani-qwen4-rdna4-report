@@ -1,0 +1,131 @@
+From 6bdcbae28c2f1f67034ef3f5df439dfd9e29b528 Mon Sep 17 00:00:00 2001
+From: YASAKANI RDNA4 Dev <dev@yasakani-rdna4.local>
+Date: Sun, 6 Dec 2026 11:41:33 +0900
+Subject: [PATCH 14/61] feat(hip): restore native RDNA4 WMMA on the s8 paths -
+ software MMA silently degraded quality
+
+Native WMMA gives a correct, high-quality answer at T=13 ("The capital of Japan is **Tokyo**")
+where the software MMA produced a degenerate character loop. This invalidates the earlier
+T>=16 gate experiments, which were all run on the software-MMA build. The T=16 breakdown is
+real and must be re-bisected with native WMMA enabled.
+---
+ WORKLOG.md                  | 37 +++++++++++++++++++++++++++++++++++++
+ src/qwen4/q4_dense_turbo.cu |  5 +++++
+ src/qwen4/q4_lnord_dense.cu |  5 +++++
+ src/qwen4/q4_moe_lnord.cu   |  5 +++++
+ 4 files changed, 52 insertions(+)
+
+diff --git a/WORKLOG.md b/WORKLOG.md
+index 1c4daf8..d11e439 100644
+--- a/WORKLOG.md
++++ b/WORKLOG.md
+@@ -478,3 +478,40 @@ N=16 で **RotG4 と BF16 の logits が完全一致**し、かつ最大 logit 
+ ### 進捗
+ - ネイティブ RDNA4 WMMA・チャットテンプレート・トークナイザーは完了。
+ - 残る唯一の阻害要因は「T≥16 で最終行の注意寄与が失われる」こと。H7 の検証が次段。
++
++## 18. 【重要】ネイティブ WMMA が必須だったこと / 過去のゲート検証は無効
++
++### 決定的な発見
++T=16 の切り分けを始めた際、ネイティブ WMMA 分岐をソフトウェア MMA に戻していた（`git checkout HEAD --`
++で 3 ファイルを revert）。その状態のまま多数のゲート検証を行っていたが、**ソフトウェア MMA は
++T≤15 でも品質を静かに劣化させていた**。
++
++ネイティブ WMMA を復元して同一プロンプトを再測定した結果:
++
++| プロンプト | ソフトウェア MMA | **ネイティブ WMMA** |
++|---|---|---|
++| pad13（T=13、末尾198） | `\nn\np\nn\n...` 改行/文字ループ（破綻） | **`</think>The capital of Japan is **Tokyo**.\n\nLocated on the eastern coast of Honshu`**（正常・高品質） |
++| pad16（T=16、末尾198） | `；；《一】   ` （破綻） | `，别慌。\n\n最近翻到一本老书，叫《中国审计史》...`（破綻） |
++
++→ **ネイティブ WMMA は必須**。ソフトウェア MMA に戻してはならない。
++→ **第11〜17節の「T≥16 ゲートを無効化しても改善しない」という結論は、すべてソフトウェア MMA 環境で
++   取った測定であり無効**。ネイティブ WMMA 環境で再検証が必要。
++
++### 現在の確定した描像（ネイティブ WMMA）
++- T=13: **正常**（正しい事実回答、高品質）
++- T=16: 破綻（無関係な中国語文章）
++- したがって **T≥16 に真の不具合が存在する**（当初の T=16 境界の見立ては正しかった）。
++
++### 次ラウンド（ネイティブ WMMA 環境で再検証）
++1. `YSKN_Q4_NO16=1`（全 T≥16 分岐 OFF）で pad16 が正常化するか。
++2. しなければ `LN16=0` / `LM16=0`（カーネル側 T=16 閾値）を個別に。
++3. 併せて `--logits-bisect` で A(N=16) の top1 が "Tokyo" 方向（正しい継続）に戻るかを確認。
++4. 特定後、修正 → 長文 → 日英コード → DFlash2 → 長文脈 → 正式ベンチ → Strata 比較 → API 導入。
++
++### 再現コマンド
++```
++powershell -ExecutionPolicy Bypass -File C:\AI\yasakani-rdna4\run_exclusive.ps1 -Tag n -CliArgs `
++  "--model ..\..\models\qwen4-35b-a3b-quality-16gb-v2.yskn --ple ..\..\models\qwen4.ple4 `
++   --max-ctx 512 --kv-rotg4 --no-graph --prompt-file ..\..\prompt_pad13.json --gen 20"
++```
++（`prompt_pad13.json` = 13トークン、`prompt_pad16.json` = 同じ末尾198で16トークンに延長）
+diff --git a/src/qwen4/q4_dense_turbo.cu b/src/qwen4/q4_dense_turbo.cu
+index 7777a5b..02dfc79 100644
+--- a/src/qwen4/q4_dense_turbo.cu
++++ b/src/qwen4/q4_dense_turbo.cu
+@@ -16,6 +16,9 @@
+ #if defined(__HIP_PLATFORM_AMD__)
+ #include "sw_mma.h"
+ #endif
++#if defined(YSKN_HIP_RDNA4) && defined(__gfx1200__)
++#include "../hip/rdna4/rdna4_helpers.cuh"
++#endif
+ #include <algorithm>
+ #include <cfloat>
+ #include <cmath>
+@@ -541,6 +544,8 @@ __device__ __forceinline__ void dt_lno_mma_s8(int* d, const unsigned* a, uint2 b
+       "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+       : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
+       : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b.x), "r"(b.y));
++#elif defined(YSKN_HIP_RDNA4) && defined(__gfx1200__)
++  yskn_hip::mma_s8s8_wmma(d, a, b.x, b.y);
+ #elif defined(__HIP_PLATFORM_AMD__)
+   sw_mma_m16n8k32_s8(d, a, b);
+ #else
+diff --git a/src/qwen4/q4_lnord_dense.cu b/src/qwen4/q4_lnord_dense.cu
+index b51f43c..4ca293e 100644
+--- a/src/qwen4/q4_lnord_dense.cu
++++ b/src/qwen4/q4_lnord_dense.cu
+@@ -5,6 +5,9 @@
+ #if defined(__HIP_PLATFORM_AMD__)
+ #include "sw_mma.h"
+ #endif
++#if defined(YSKN_HIP_RDNA4) && defined(__gfx1200__)
++#include "../hip/rdna4/rdna4_helpers.cuh"
++#endif
+ #include <cmath>
+ #include <cstdlib>
+ 
+@@ -132,6 +135,8 @@ __device__ __forceinline__ void lnod_mma_s8(int* d, const unsigned* a, uint2 b)
+       "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+       : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
+       : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b.x), "r"(b.y));
++#elif defined(YSKN_HIP_RDNA4) && defined(__gfx1200__)
++  yskn_hip::mma_s8s8_wmma(d, a, b.x, b.y);
+ #elif defined(__HIP_PLATFORM_AMD__)
+   sw_mma_m16n8k32_s8(d, a, b);
+ #else
+diff --git a/src/qwen4/q4_moe_lnord.cu b/src/qwen4/q4_moe_lnord.cu
+index 208e4b8..185a50c 100644
+--- a/src/qwen4/q4_moe_lnord.cu
++++ b/src/qwen4/q4_moe_lnord.cu
+@@ -12,6 +12,9 @@
+ #if defined(__HIP_PLATFORM_AMD__)
+ #include "sw_mma.h"
+ #endif
++#if defined(YSKN_HIP_RDNA4) && defined(__gfx1200__)
++#include "../hip/rdna4/rdna4_helpers.cuh"
++#endif
+ #include <algorithm>
+ #include <cmath>
+ #include <stdexcept>
+@@ -198,6 +201,8 @@ __device__ __forceinline__ void lno_mma_s8(int* d, const unsigned* a, uint2 b) {
+       "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+       : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
+       : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b.x), "r"(b.y));
++#elif defined(YSKN_HIP_RDNA4) && defined(__gfx1200__)
++  yskn_hip::mma_s8s8_wmma(d, a, b.x, b.y);
+ #elif defined(__HIP_PLATFORM_AMD__)
+   // Software emulation of mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 for AMD (wave32).
+   // Fragment layout (NVIDIA PTX ISA):

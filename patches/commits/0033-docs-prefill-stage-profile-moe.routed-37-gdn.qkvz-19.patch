@@ -1,0 +1,66 @@
+From 32aacb580dd727f3cf4e8f079751ced6fc0ee87f Mon Sep 17 00:00:00 2001
+From: YASAKANI RDNA4 Dev <dev@yasakani-rdna4.local>
+Date: Sun, 6 Dec 2026 12:40:35 +0900
+Subject: [PATCH 33/61] docs: prefill stage profile - moe.routed 37%, gdn.qkvz
+ 19%; LNORD dequant suspected bottleneck
+
+---
+ WORKLOG.md | 48 ++++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 48 insertions(+)
+
+diff --git a/WORKLOG.md b/WORKLOG.md
+index b573d45..ce3f5ac 100644
+--- a/WORKLOG.md
++++ b/WORKLOG.md
+@@ -973,3 +973,51 @@ Let me be accurate and concise. ... 1. A transformer is a neural network archite
+   置き換えれば HC pre prefill を有効化でき、prefill はさらに向上する見込み。
+ - `launch_q4_gdn_prefill_chunk64` の起動設定不具合の修復。
+ - `k_linear_q8_tc_prefill<64>` 系（T≥64）の検証。
++
++## 25. Strata 完封に向けたプリフィル内訳の実測（N=1006）
++
++`YSKN_Q4_PROF_PREFILL=1` でプリフィルの段階別内訳を取得（stderr に出力される）。
++
++| 段階 | ms | 比率 |
++|---|---|---|
++| **moe.routed (x40)** | **975.21** | **36.9%** |
++| **gdn.qkvz+ab (x30)** | **511.66** | **19.4%** |
++| gdn.out+hc (x30) | 215.15 | 8.2% |
++| hc_pre (x80) | 204.91 | 7.8% |
++| qsa.qkv_idx (x10) | 177.82 | 6.7% |
++| embed+ple | 136.79 | 5.2% |
++| qsa.attn (x10) | 133.37 | 5.1% |
++| qsa.o+hc (x10) | 63.51 | 2.4% |
++| moe.shared (x40) | 61.21 | 2.3% |
++| moe.router (x40) | 53.76 | 2.0% |
++| qsa.prep (x10) | 52.09 | 2.0% |
++| gdn.chunk64 (x30) | 43.40 | 1.6% |
++| mlp.hc_comb (x40) | 9.86 | 0.4% |
++| gdn.norm_gate | 1.06 | 0.0% |
++| final_hc+lm_head | 0.05 | 0.0% |
++| **合計 (GPU)** | **2639.85 ms** | **381.1 tok/s** |
++
++壁時計は 3011.8 ms（334 tok/s）なので、起動オーバーヘッド等の隙間が約 372 ms（12%）。
++
++### 分かったこと
++- **MoE routed が最大（37%）**、次に **GDN の qkvz+ab（19%）**。
++- MoE prefill は `lno_mma_s8`（=ネイティブ WMMA）を既に使用。それでも遅い。
++- 計算量から逆算すると実効 **約 1〜2 TFLOPS** しか出ていない。INT8 TC の peak には遠い。
++- 重み 16GB を 2 チャンク（kTmax=512 なので 1006 は 512+494 に分割）で2回読むため
++  実質 32GB を 2.6 秒＝**約 12 GB/s**。メモリ帯域（300〜400 GB/s）からも大きく乖離。
++  → **LNORD のデコード（6/8bit アンパック + LUT）がボトルネック**と推定。
++
++### 試して駄目だった最適化
++| 試行 | 結果 |
++|---|---|
++| `PF_CAP=32`（融合MoEを使わせる） | 20.90 tok/s（大幅悪化） |
++| `PF_CAP=8` | 7.85 tok/s（さらに悪化） |
++| `GDN64=1`（chunk64 有効化） | 起動失敗（MMAとは別の不具合） |
++| T≥16 全ON（MMA修正後） | 44.80 tok/s（bf16ソフトMMAが遅い） |
++
++### 次の候補（優先順）
++1. **LNORD デコードのベクトル化/効率改善**（最大効果。MoE と GDN qkvz の両方に効く）
++2. **12GB speed-light v2 モデル**の評価（重みが 11.6GB → デコード対象が約26%減。
++   VRAM 余力が増え長文脈にも有利）
++3. `mma_s8s8_wmma` の D 変換コスト削減（現在 1 MMA あたり約32シャッフル）
++4. `launch_q4_gdn_prefill_chunk64` の起動設定不具合の修復

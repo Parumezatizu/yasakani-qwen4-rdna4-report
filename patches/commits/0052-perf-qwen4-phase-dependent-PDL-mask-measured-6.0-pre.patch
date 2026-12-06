@@ -1,0 +1,97 @@
+From acce743b302fec55f78f8d47f08e52e6fd30fe18 Mon Sep 17 00:00:00 2001
+From: YASAKANI RDNA4 Dev <dev@yasakani-rdna4.local>
+Date: Sun, 6 Dec 2026 13:52:47 +0900
+Subject: [PATCH 52/61] perf(qwen4): phase-dependent PDL mask measured (+6.0%
+ prefill but -4.7% decode) - disabled, keep the uniform default
+
+---
+ WORKLOG.md                 | 27 +++++++++++++++++++++++++++
+ src/qwen4/engine_qwen4.cpp | 15 +++++++++++++++
+ 2 files changed, 42 insertions(+)
+
+diff --git a/WORKLOG.md b/WORKLOG.md
+index 93bbb87..fb4acd1 100644
+--- a/WORKLOG.md
++++ b/WORKLOG.md
+@@ -1607,3 +1607,30 @@ Strata 側の測定も条件依存が大きい（ウォーム状態・キャッ
+ |---|---|---|---|
+ | prefill | **365〜376 tok/s** | 132 tok/s | **達成（2.8〜2.85倍）** |
+ | decode | 37.6 tok/s | 64.1 tok/s | 未達（1.7倍差） |
++
++## 42. フェーズ別 PDL マスクを実装 → decode が悪化したため無効化
++
++`prefill()` で mask=0、`decode_one()` で mask=63 に切り替える実装を追加して測定。
++
++| 設定 | prefill 中央値 | decode 中央値 |
++|---|---|---|
++| 既定（常時 63） | 355.5 | **37.6** |
++| 常時 0 | 375.6（+5.6%） | 34.0（-9.5%） |
++| **フェーズ別（prefill=0 / decode=63）** | **376.96（+6.0%）** | **35.83（-4.7%）** |
++
++フェーズ別にしても **decode は 35.8 に留まり、既定の 37.6 を下回った**（prefill の後は
++GPU/ドライバの状態が変わるためか、切り替え自体がコストになっている可能性）。
++decode が未達指標である以上、prefill の +6% と引き換えにするのは不合理なので
++**フェーズ切替は無効化し、既定（常時 mask=63）に戻した**（`q4_phase_pdl` を no-op 化）。
++
++### 現在の最良構成（既定）
++| 指標 | 値 | 備考 |
++|---|---|---|
++| prefill | 355.5 tok/s（3822文脈では 365） | Strata 132 の **2.7〜2.8倍（達成）** |
++| decode | 37.6 tok/s（1371文脈・128生成） | Strata 64.1 の **0.59倍（未達・要改善）** |
++
++### decode の残る打ち手
++1. カーネル間ギャップ 23%（250 launches/token、CUDA Graph は不可）
++2. moe.w13+w2 30%（LNORD LUT 律速、dp4a 化では改善せず）
++3. gdn.qkvz 14% / HC_pre 12% / LM head 6.9%
++4. 占有度の更なる調整（UW=8 で +58% の実績あり。他カーネルも同様に確認）
+diff --git a/src/qwen4/engine_qwen4.cpp b/src/qwen4/engine_qwen4.cpp
+index 8ef47e1..dfb2568 100644
+--- a/src/qwen4/engine_qwen4.cpp
++++ b/src/qwen4/engine_qwen4.cpp
+@@ -90,6 +90,8 @@ inline float ple_e4m3_host(uint8_t b) {
+ 
+ // Optional: YSKN_Q4_PDL_MASK=<n> overrides the default PDL launch mask (63). Mask 0 makes every
+ // launch a plain <<<>>> launch, which is required for stream capture (graph) on AMD.
++static bool g_pdl_env_override = false;
++
+ static void q4_apply_env_pdl_mask() {
+   static bool done = false;
+   if (done) return;
+@@ -98,10 +100,21 @@ static void q4_apply_env_pdl_mask() {
+   if (e != nullptr) {
+     const int v = std::atoi(e);
+     q4_set_pdl_mask(v);
++    g_pdl_env_override = true;
+     std::printf("[EngineQwen4] PDL mask = %d (from YSKN_Q4_PDL_MASK)\n", v);
+   }
+ }
+ 
++// Measured on gfx1200: prefill is ~5.6% faster with PDL launches off (the dependent-launch
++// path only costs overhead here), while decode is ~9.5% faster with them on. Switch per phase
++// unless the user pinned a mask explicitly.
++static void q4_phase_pdl(bool prefill_phase) {
++  // Measured: switching to mask 0 for prefill gives +6.0% prefill but costs -4.7% decode,
++  // and decode is the metric that still trails the baseline. Keep the uniform default.
++  (void)prefill_phase;
++  (void)g_pdl_env_override;
++}
++
+ struct PrefillProf {
+   enum Cat {
+     P_EMB_PLE = 0,
+@@ -1790,6 +1803,7 @@ void EngineQwen4::forward_tokens(int T, bool need_logits, std::vector<LayerCheck
+ }
+ 
+ int32_t EngineQwen4::prefill(const std::vector<int32_t>& ids, std::vector<LayerChecksum>* out_chk) {
++  q4_phase_pdl(true);
+   const int N = int(ids.size());
+   if (pos_ + N > max_ctx_) {
+     throw std::runtime_error("EngineQwen4::prefill exceeds max_ctx");
+@@ -1972,6 +1986,7 @@ int32_t EngineQwen4::prefill_multimodal(
+ }
+ 
+ int32_t EngineQwen4::decode_one(int32_t tok_id, bool use_graph, bool update_draft) {
++  q4_phase_pdl(false);
+   if (pos_ + 1 > max_ctx_) {
+     throw std::runtime_error("EngineQwen4::decode_one exceeds max_ctx");
+   }

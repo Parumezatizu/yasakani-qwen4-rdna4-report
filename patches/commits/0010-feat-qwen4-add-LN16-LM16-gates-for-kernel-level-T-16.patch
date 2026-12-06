@@ -1,0 +1,120 @@
+From 1b58690d2c11daa02aabefd32dfdfa401e3b8f06 Mon Sep 17 00:00:00 2001
+From: YASAKANI RDNA4 Dev <dev@yasakani-rdna4.local>
+Date: Sun, 6 Dec 2026 11:25:57 +0900
+Subject: [PATCH 10/61] feat(qwen4): add LN16/LM16 gates for kernel-level T=16
+ thresholds; record they do not explain the bug
+
+---
+ WORKLOG.md                  | 38 +++++++++++++++++++++++++++++++++++++
+ src/qwen4/q4_linear_moe.cu  | 13 ++++++++++++-
+ src/qwen4/q4_lnord_dense.cu | 13 ++++++++++++-
+ 3 files changed, 62 insertions(+), 2 deletions(-)
+
+diff --git a/WORKLOG.md b/WORKLOG.md
+index fd7a572..9691e0c 100644
+--- a/WORKLOG.md
++++ b/WORKLOG.md
+@@ -356,3 +356,41 @@ HuggingFace `yasakani-dev/Qwen4-35B-A3B-YASAKANI` から**必要なファイル
+ 4. `launch_q4_gdn_state` の T 依存ループ（チャンク境界）を精査。
+ 5. 上記で特定後、修正 → 再現ケース → 長文 → 日英コード → DFlash2 → 長文脈 → 正式ベンチ →
+    **Strata 構成との品質・速度比較** → OpenAI 互換 API 導入完了。
++
++## 14. カーネル側 T=16 閾値の発見と、それでも説明できないこと
++
++### 新たに発見した T=16 閾値（エンジン外、NO16 の対象外だった）
++1. `q4_lnord_dense.cu:1112` — `launch_q4_lnord_dense_linear` が
++   **T≤15 は `k_lnord_dense_tc<K,8>`（Tタイル8）／T≥16 は `k_lnord_dense_tc_prefill<K,32>`（Tタイル32）**。
++2. `q4_linear_moe.cu:3679` — `launch_q4_linear` が **T≥16 で INT8 TC prefill GEMM** に切替
++   （`k_linear_q8_tc_prefill<32|64>`）。
++3. `q4_linear_moe.cu:3857` — MoE ルーターは **T=1 / T=2..8 / T=9..15（`k_moe_router_shgate_pdl`
++   + `k_moe_route_256_warp_pdl`）/ T≥16（`launch_q4_linear` + `k_moe_route_256_shgate_pdl`）**の4経路。
++
++### 検証結果（すべて排他運用手順で実施、復帰と health 200 を確認）
++| 設定 | 22トークン生成の結果 |
++|---|---|
++| なし（ベース） | LIMRA 生命保険の文章（破綻） |
++| `YSKN_Q4_LN16=0`（1 を Tタイル8 に降格） | 改行・`198/91` のループ（破綻） |
++| `YSKN_Q4_LM16=0`（2 を T<16 経路に降格） | 空白 `220` のループ（破綻） |
++| `NO16=1 + LN16=0 + LM16=0`（全ゲート同時無効） | 改行 `198` のループ（破綻） |
++
++→ **発見済みの T=16 閾値だけでは原因を説明できない。** 各設定で「壊れ方」は変わるが、常に壊れる。
++   つまり複数の T=16 経路が個別に壊れている可能性、または未発見の要因が別にある。
++
++### 新たな仮説（次ラウンドの最有力）
++- **H5: RotG4 KV の量子化グループ境界が 16**。位置 0–15 が第0グループ、16–31 が第1グループに入り、
++  グループ単位のスケール計算（FWHT / scale）が gfx1200 で誤っている可能性。
++  検証: `--kv-bf16` で「T=16 の一括プリフィル」の logits が平坦化するかを
++  `--logits-bisect` で確認（以前は生成のみで比較しており、logits の境界は未測定）。
++- **H6: 複数の T≥16 カーネルがそれぞれ独立に壊れている**（`k_lnord_dense_tc_prefill` と
++  `k_linear_q8_tc_prefill` の両方に AMD 固有の不具合）。
++  検証: 個別カーネルを単体で呼ぶ小テストを作り、CPU 参照と比較（`lnod_mma_s8` は検証済みだが
++  `k_lnord_dense_tc_prefill` / `k_linear_q8_tc_prefill` のタイル処理自体は未検証）。
++
++### 次ラウンド手順
++1. H5: `--kv-bf16` で `--logits-bisect` を実行し、A(N=16) の top1 が平坦化するか確認。
++   平坦化しなければ KV 量子化が原因、するなら KV 非依存の共通処理。
++2. H6: `k_linear_q8_tc_prefill<32>` と `k_lnord_dense_tc_prefill<K,32>` を直接呼ぶ単体テストを作り、
++   T=16 の小さな行列で CPU 参照と比較（最も確実）。
++3. 特定後、修正 → 再現 → 長文 → 日英コード → DFlash2 → 長文脈 → 正式ベンチ → Strata 比較 → API 導入。
+diff --git a/src/qwen4/q4_linear_moe.cu b/src/qwen4/q4_linear_moe.cu
+index 84700e9..445a240 100644
+--- a/src/qwen4/q4_linear_moe.cu
++++ b/src/qwen4/q4_linear_moe.cu
+@@ -7,6 +7,17 @@
+ #include <cuda_fp4.h>
+ #include <cuda_fp8.h>
+ #include <cmath>
++#include <cstdlib>
++
++// Diagnostic: YSKN_Q4_LM16=0 forces the T<16 kernel variant even when T>=16.
++static bool q4_t16_gate_LM16() {
++  static const bool on = [] {
++    const char* e = std::getenv("YSKN_Q4_LM16");
++    return !(e != nullptr && e[0] == '0');
++  }();
++  return on;
++}
++
+ #include <stdexcept>
+ 
+ namespace yskn_q4 {
+@@ -3676,7 +3687,7 @@ void launch_q4_hc_pre_prefill(const Q4Weight& down, const Q4Weight* inj_opt, con
+ 
+ void launch_q4_linear(const Q4Weight& w, const float* x, const __half* x_h_opt, float* y,
+                       int T, cudaStream_t s, bool add) {
+-  if (T >= 16 && (w.cols & 31) == 0) {
++  if (T >= 16 && q4_t16_gate_LM16() && (w.cols & 31) == 0) {
+     if (w.dtype == 2 && (w.cols & 63) == 0) {
+       if (w.rows >= 2048 && T >= 64) {
+         const dim3 g((w.rows + 63) / 64, (T + 63) / 64);
+diff --git a/src/qwen4/q4_lnord_dense.cu b/src/qwen4/q4_lnord_dense.cu
+index 31c5e9a..b51f43c 100644
+--- a/src/qwen4/q4_lnord_dense.cu
++++ b/src/qwen4/q4_lnord_dense.cu
+@@ -6,6 +6,17 @@
+ #include "sw_mma.h"
+ #endif
+ #include <cmath>
++#include <cstdlib>
++
++// Diagnostic: YSKN_Q4_LN16=0 forces the T<16 kernel variant even when T>=16.
++static bool q4_t16_gate_LN16() {
++  static const bool on = [] {
++    const char* e = std::getenv("YSKN_Q4_LN16");
++    return !(e != nullptr && e[0] == '0');
++  }();
++  return on;
++}
++
+ #include <cstring>
+ #include <stdexcept>
+ #include <type_traits>
+@@ -1109,7 +1120,7 @@ void launch_q4_lnord_dense_linear_prepped(
+     else if (K == 6) k_lnord_dense_tc_prefill<6, 64, UW><<<g, UW * 32, 0, s>>>(lno, lut8, tau, d_qx, d_alpha, y, N, Kc, T, add_direct);
+     else if (K == 8) k_lnord_dense_tc_prefill<8, 64, UW><<<g, UW * 32, 0, s>>>(lno, lut8, tau, d_qx, d_alpha, y, N, Kc, T, add_direct);
+     else throw std::runtime_error("Unsupported LNORD K");
+-  } else if (T >= 16) {
++  } else if (T >= 16 && q4_t16_gate_LN16()) {
+     const dim3 g((ntiles + UW - 1) / UW, (T + 31) / 32);
+     if (K == 4) k_lnord_dense_tc_prefill<4, 32, UW><<<g, UW * 32, 0, s>>>(lno, lut8, tau, d_qx, d_alpha, y, N, Kc, T, add_direct);
+     else if (K == 6) k_lnord_dense_tc_prefill<6, 32, UW><<<g, UW * 32, 0, s>>>(lno, lut8, tau, d_qx, d_alpha, y, N, Kc, T, add_direct);

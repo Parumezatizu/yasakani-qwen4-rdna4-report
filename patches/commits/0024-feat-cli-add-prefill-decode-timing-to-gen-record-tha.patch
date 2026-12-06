@@ -1,0 +1,81 @@
+From acfe53d550471dbef88eb1101cc63a8ae8068fe6 Mon Sep 17 00:00:00 2001
+From: YASAKANI RDNA4 Dev <dev@yasakani-rdna4.local>
+Date: Sun, 6 Dec 2026 12:03:09 +0900
+Subject: [PATCH 24/61] feat(cli): add prefill/decode timing to --gen; record
+ that long prompts hard-fail at lmhead_q8
+
+---
+ WORKLOG.md              | 27 +++++++++++++++++++++++++++
+ src/qwen4/qwen4_cli.cpp | 12 ++++++++++++
+ 2 files changed, 39 insertions(+)
+
+diff --git a/WORKLOG.md b/WORKLOG.md
+index b3e2af0..e461378 100644
+--- a/WORKLOG.md
++++ b/WORKLOG.md
+@@ -694,3 +694,30 @@ T=512 でも T=256 でも同じなので、**T 依存ではなく `--bench` 経
+    `q4_lm_head_argmax_q8` の起動引数（グリッド/共有メモリ/null チェック）を確認する。
+    代替として `--gen` の所要時間から簡易的に tok/s を算出する方法も使える
+    （`Loaded in` と gen のトークン数から概算）。
++
++### 19.4 【新規・重要】長いプロンプトで `lmhead_q8: invalid argument`（T≤24 は成功）
++`--gen` 経路でも 246トークンのプロンプトで同じエラー。つまり `--bench` 固有ではなく
++**T が大きいときのハード失敗**（品質劣化ではなく即エラー）。
++
++| プロンプト長 | 結果 |
++|---|---|
++| T=13 / 16 / 22 / 24 | 成功（文脈も正しく理解） |
++| T=246 | `ERROR: CUDA error in lmhead_q8: invalid argument` |
++| T=256（bench） | 同上 |
++| T=512（bench） | 同上 |
++
++**これは「長文脈対応（≥64K）」という目標に直結する阻害要因**。T≤24 で成功するため、
++`kTmax`(512) より小さい別の閾値が 24〜246 の間に存在する。
++
++疑わしい箇所:
++- `q4_lm_head_argmax_q8` の起動引数（グリッド/共有メモリ）。T に依存した値を渡していないか。
++- 最終 `run_hc_pre(..., T=1)` に渡す `hn_qx_last = d_Hn_qx_ + (T-1)*2048` /
++  `hn_xsc_last = d_Hn_xsc_ + (T-1)*256` の**確保サイズ**（T が大きいと範囲外の可能性）。
++- `d_logits_` の確保サイズ。
++- `forward_tokens` 内で T に比例して増えるスクラッチ（`d_qkvz_`, `d_gq_/d_gk_/d_gv_` 等）。
++
++### 次ラウンド
++1. T=32 / 48 / 64 を試して**正確な閾値**を特定（閾値の値から該当バッファを推定できる）。
++2. エラー直前のカーネルを特定するため `YSKN_Q4_DBG_DISPATCH` と併用、または `cudaGetLastError` の
++   チェックを細かく入れる。
++3. 修正後、長文脈（8K/32K/64K）→ DFlash2 → 正式ベンチ → Strata 比較 → API 導入。
+diff --git a/src/qwen4/qwen4_cli.cpp b/src/qwen4/qwen4_cli.cpp
+index 357eb3f..f290e98 100644
+--- a/src/qwen4/qwen4_cli.cpp
++++ b/src/qwen4/qwen4_cli.cpp
+@@ -359,6 +359,7 @@ int main(int argc, char** argv) {
+       }
+       std::printf("\n=== Generation smoke test (%d tokens) ===\n", do_gen);
+       int32_t tok;
++      auto t_pf0 = std::chrono::steady_clock::now();
+       if (inject_seq) {
+         // Feed the prompt one token at a time (prefill 1, then decode_one) instead of a batched prefill.
+         tok = eng.prefill(std::vector<int32_t>(prompt.begin(), prompt.begin() + 1));
+@@ -369,11 +370,22 @@ int main(int argc, char** argv) {
+         tok = eng.prefill(prompt);
+         std::printf("  frontier=%d\n", tok);
+       }
++      const double pf_ms = std::chrono::duration<double, std::milli>(
++                               std::chrono::steady_clock::now() - t_pf0).count();
++      std::printf("  TIMING prefill: %zu tok in %.1f ms (%.2f tok/s)\n",
++                  prompt.size(), pf_ms, prompt.size() * 1000.0 / pf_ms);
++      const auto t_d0 = std::chrono::steady_clock::now();
+       for (int i = 0; i < do_gen; ++i) {
+         tok = eng.decode_one(tok, use_graph, /*update_draft=*/true);
+         std::printf("  gen[%d]=%d\n", i, tok);
+         if (tok <= 0) break;
+       }
++      const double d_ms = std::chrono::duration<double, std::milli>(
++                              std::chrono::steady_clock::now() - t_d0).count();
++      std::printf("  TIMING decode: %d tok in %.1f ms (%.2f tok/s, %.2f ms/tok) | VRAM=%.2f GiB\n",
++                  do_gen, d_ms, d_ms > 0 ? do_gen * 1000.0 / d_ms : 0.0,
++                  d_ms / std::max(1, do_gen),
++                  double(eng.vram_bytes()) / (1024.0 * 1024.0 * 1024.0));
+       // Dump logits for parity checking (optional).
+       if (!dump_logits_path.empty()) {
+         std::vector<float> logits;

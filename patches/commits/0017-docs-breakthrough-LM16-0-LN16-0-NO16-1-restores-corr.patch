@@ -1,0 +1,47 @@
+From 87ec42be6df05d197c4ebd257bd60331075b05a4 Mon Sep 17 00:00:00 2001
+From: YASAKANI RDNA4 Dev <dev@yasakani-rdna4.local>
+Date: Sun, 6 Dec 2026 11:46:44 +0900
+Subject: [PATCH 17/61] docs: breakthrough - LM16=0 + LN16=0 + NO16=1 restores
+ correct context at T=16
+
+The model correctly quotes the prompt instead of emitting unrelated text, so several T>=16
+paths are independently broken and at least two must be disabled together.
+---
+ WORKLOG.md | 27 +++++++++++++++++++++++++++
+ 1 file changed, 27 insertions(+)
+
+diff --git a/WORKLOG.md b/WORKLOG.md
+index 8abdeac..ae3efc3 100644
+--- a/WORKLOG.md
++++ b/WORKLOG.md
+@@ -539,3 +539,30 @@ LM16=0 で「中国語の無関係文」→「流暢な英語の無関係文」
+ 2. `k_linear_q8_tc_prefill<32>` を単体で呼ぶテストを作り、T=16 の小行列で CPU 参照と比較（確実）。
+    疑わしいのは T タイル 32 の端数処理（T=16 は 32 未満なので半分が無効行）。
+ 3. 修正後、再現 → 長文 → 日英コード → DFlash2 → 長文脈 → 正式ベンチ → Strata 比較 → API 導入。
++
++### 18.3 【突破口】3ゲート同時無効化で T=16 が正常化
++`YSKN_Q4_LM16=0 + YSKN_Q4_LN16=0 + YSKN_Q4_NO16=1` で pad16（T=16）:
++
++```
++The user's message is "a a a The capital of Japan is" —
++```
++
++**モデルがプロンプトを正しく認識**（内容を正確に引用）。中国語の無関係文でも英語の無関係文でもなく、
++文脈が正しく伝わっている。16トークンで切れているだけ（思考ブロックの途中）。
++
++個別検証との比較:
++| 設定 | 結果 |
++|---|---|
++| なし | 中国語の無関係文（文脈喪失） |
++| `NO16=1` のみ | `h0927/ldh0927...`（破綻） |
++| `LN16=0` のみ | 中国語のまま（変化なし） |
++| `LM16=0` のみ | 流暢な英語だが無関係 |
++| **3つ同時** | **正しくプロンプトを認識** |
++
++→ **複数の T≥16 経路が独立に壊れている**。少なくとも2つ以上を同時に無効化する必要がある。
++
++### 次ラウンド（二分）
++1. `LM16=0 + NO16=1`（LN16 を外す）→ 正常なら LN16 は不要。
++2. `LM16=0 + LN16=0`（NO16 を外す）→ 正常なら NO16 側の分岐は無関係。
++3. 特定した組み合わせの中から、さらに個別分岐（Q8PREP/OUTQ8PF/GDNOUTPF/HCPREPF/QSA_TC/QSAPREDEC）を戻して真犯人を1つずつ特定。
++4. 修正（カーネル側の端数処理を直すのが本筋）→ 再現 → 長文 → 日英コード → DFlash2 → 長文脈 → 正式ベンチ → Strata 比較 → API 導入。

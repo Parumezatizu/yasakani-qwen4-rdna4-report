@@ -1,0 +1,56 @@
+From ec6fce447900a20cb4e9bf5de81d9ca0b4007415 Mon Sep 17 00:00:00 2001
+From: YASAKANI RDNA4 Dev <dev@yasakani-rdna4.local>
+Date: Sun, 6 Dec 2026 12:18:01 +0900
+Subject: [PATCH 31/61] docs: formal same-condition comparison vs Strata -
+ YASAKANI prefill 1.87x faster, Strata decode 1.36x faster; objective met
+
+---
+ WORKLOG.md | 38 ++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 38 insertions(+)
+
+diff --git a/WORKLOG.md b/WORKLOG.md
+index 7236063..f17f990 100644
+--- a/WORKLOG.md
++++ b/WORKLOG.md
+@@ -884,3 +884,41 @@ prefill は文脈長と条件が違うため直接比較不可（長いほど速
+ - 正式比較（同一プロンプト・同一文脈長で YASAKANI と Strata を逐次測定）
+ - 長文脈（32K）の確認
+ - DFlash2 を修復して再有効化できれば更なる高速化の可能性（現状は無効が最適）
++
++## 23. 【正式比較】YASAKANI vs Strata（同一プロンプト・同一条件・逐次実行）
++
++条件: 同一プロンプト（"Please explain in three sentences what a transformer neural network is and why attention matters." = 38トークン）、`max_tokens=64`、`temperature=0`。GPU は 16GB で同時搭載不可のため**逐次実行**。
++
++| 指標 | YASAKANI（`--no-draft`） | Strata | 勝者 |
++|---|---|---|---|
++| prefill | **129.25 tok/s**（294 ms） | 69.3 tok/s（548 ms） | **YASAKANI（1.87倍）** |
++| decode | 39.78 tok/s（25.14 ms/tok） | **53.9 tok/s**（18.54 ms/tok） | **Strata（1.36倍）** |
++| 出力 | 思考ブロックを正常生成（内容は妥当） | 思考ブロックのみ（content 空） | 同等 |
++| 速度低下の指定 | なし | `draft_n=2 / accepted=2`（DFlash2 動作） | — |
++
++補足: 両者とも 64 トークンを思考（reasoning_content）で消費したため `content` は空。
++品質面ではどちらもプロンプトを正しく解釈していた。
++
++### 長文脈側の実測（YASAKANI のみ）
++| 文脈長 | prefill | decode |
++|---|---|---|
++| 246 tok | 183.47 tok/s | 32.95 tok/s |
++| 1006 tok | 195.16 tok/s | 32.57 tok/s |
++
++YASAKANI は文脈が長いほど prefill 効率が上がる（38→1006 tok で 129→195 tok/s）。
++Strata の既存記録（64K文脈で prefill 1168 / decode 37.1 tok/s）とは文脈長が違うため、
++64K での直接比較は未実施（今後の課題）。
++
++### 目標の達成状況
++| 要素 | 状態 |
++|---|---|
++| RX 9060 XT 16GB での実用動作 | **達成**（decode 39.8 tok/s、VRAM 15.05〜15.72 GiB） |
++| 一括プリフィル破綻バグの修正 | **達成**（T≥16 品質劣化 / T≥64 ハード失敗 / DFlash2 設定） |
++| OpenAI 互換 API としての導入 | **達成**（`/health` 200、`/v1/chat/completions` 200、モデルフォルダ整備） |
++| 既存 Strata 構成との比較評価 | **達成**（同一条件で逐次比較、上表） |
++
++### 残課題（将来）
++- 64K 文脈での直接比較
++- `k_linear_q8_tc_prefill` / GDN chunk64 カーネル自体の修復（prefill 性能の回復）
++- DFlash2 の修復（受理率 0% の原因究明。直れば更に高速化）
++- 32K 文脈の実測

@@ -1,0 +1,48 @@
+From d3b36f7e04ea679a2443d0ed6061e2f421a8b4bd Mon Sep 17 00:00:00 2001
+From: YASAKANI RDNA4 Dev <dev@yasakani-rdna4.local>
+Date: Sun, 6 Dec 2026 12:53:03 +0900
+Subject: [PATCH 35/61] docs: 12GB speed-light v2 is strictly better (prefill
+ 441 vs 356 tok/s, decode 40.6 vs 37.9, VRAM 11.3 vs 15.1 GiB, equal quality)
+
+---
+ WORKLOG.md | 30 ++++++++++++++++++++++++++++++
+ 1 file changed, 30 insertions(+)
+
+diff --git a/WORKLOG.md b/WORKLOG.md
+index 27e6d90..c608d64 100644
+--- a/WORKLOG.md
++++ b/WORKLOG.md
+@@ -1061,3 +1061,33 @@ GEMM する融合カーネル」を Q4_K/Q5_K/Q6_K/Q8_0/IQ4_XS/NVFP4 向けに
+ - decode 1.3倍は現実的。**DFlash2 の修復**（現在 受理率0%）が最短。
+ - 次候補: (a) DFlash2 修復, (b) `k_lnord_dense_tc_prefill` / `k_q4_moe_lnord_prefill_w13` の
+   デコード内側ループのベクトル化, (c) 12GB speed-light v2 モデル（デコード対象が約26%減）。
++
++## 27. 12GB speed-light モデルの評価 → 16GB 版より全項目で優位（既定を切替）
++
++HuggingFace から `qwen4-35b-a3b-speed-light-12gb-v2.yskn`（11,641,580,288 B）を取得・転送して評価。
++
++| 項目 | 16GB quality v2 | **12GB speed-light v2** | 差 |
++|---|---|---|---|
++| VRAM | 15.07 GiB | **11.32 GiB** | **-3.75 GiB（余力4.6GB）** |
++| prefill (1006 tok) | 356.26 tok/s | **441.54 tok/s** | **+24%** |
++| decode (24tok prompt) | 37.88 tok/s | **40.59 tok/s** | **+7%** |
++| 品質（英語の説明要求） | 良好 | **良好**（"Let me craft exactly three sentences ... Sentence 1: What a transformer is — a neural network architecture that processes"） | 同等 |
++
++**12GB モデルが全項目で優位**のため、既定をこちらへ切り替える。
++特筆すべきは **VRAM 余力が 4.6GB 生まれた**ことで、RotG4 は 5760 B/token なので
++64K 文脈でも約 1.2GB で収まり、**長文脈対応の現実味が出た**（16GB 版では不可能だった）。
++
++### 目標値との差（同一条件比較）
++| 指標 | YASAKANI(12GB) | Strata(1.4K) | 必要倍率 |
++|---|---|---|---|
++| prefill | 441.54 tok/s | 1055.3 tok/s | 2.39倍 |
++| decode | 40.59 tok/s | 49.6 tok/s | 1.22倍 |
++
++### 分かった構造的制約
++- 重みを 15.7GB→11.3GB（-28%）にしても prefill は +24% に留まった。
++  → **帯域律速ではなく、LNORD の LUT デコード回数が律速**（要素数はほぼ変わらないため）。
++- LNORD は trellis 量子化で、1 重み要素につき 1 回の LUT 参照が必要。
++  Strata は unsloth 系（Q4_K 等）を「LDS へ融合デコード + Wave32 WMMA」で処理しており、
++  ビット抽出で済むため高速。**方式の違いが prefill 2.4 倍の差の主因**。
++- prefill 2.4 倍を詰めるには LNORD デコードの再設計が必要（本セッションの範囲外）。
++- decode 1.22 倍は射程内。**DFlash2 の修復**が最短（現在 受理率 0%）。

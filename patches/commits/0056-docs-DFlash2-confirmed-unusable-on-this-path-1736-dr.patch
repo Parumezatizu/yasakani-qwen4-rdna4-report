@@ -1,0 +1,28 @@
+From 14fcb21c94efadaefe7fc4df938ef4ae4ebd1b91 Mon Sep 17 00:00:00 2001
+From: YASAKANI RDNA4 Dev <dev@yasakani-rdna4.local>
+Date: Sun, 6 Dec 2026 14:12:06 +0900
+Subject: [PATCH 56/61] docs: DFlash2 confirmed unusable on this path (1736
+ drafts / 3 accepted, 0.91 tok/s)
+
+---
+ WORKLOG.md | 10 ++++++++++
+ 1 file changed, 10 insertions(+)
+
+diff --git a/WORKLOG.md b/WORKLOG.md
+index c2ae477..432edf7 100644
+--- a/WORKLOG.md
++++ b/WORKLOG.md
+@@ -1720,3 +1720,13 @@ launch_bounds のようなパラメータ調整の段階は終わり、**カー
+ | 総合（wall） | 1.92 倍で負け |
+ 
+ **目標「prefill・decode 両方で Strata を上回る」は未達。** decode が本質的な課題。
++
++## 46. DFlash2 は現ビルドでも完全に有害（確定）
++
++MMA スタブ修正後も再検証（16GB v2、API経由、256生成）:
++```
++mode=dflash2  draft_n=1736  draft_n_accepted=3  decode=0.91 tok/s
++```
++**1736 回ドラフトして 3 回しか当たらない（受理率 0.17%）。decode は 0.91 tok/s で、
++--no-draft 時の 37 tok/s に対して約 1/40。** DFlash2 は AMD 経路では実用にならない。
++→ **`--no-draft` を必須**とする（既定で無効にすべき）。

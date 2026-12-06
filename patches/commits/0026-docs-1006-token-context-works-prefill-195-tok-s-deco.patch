@@ -1,0 +1,43 @@
+From 234c9dbb9fed1f0d64c93c1204b1aad320a37a53 Mon Sep 17 00:00:00 2001
+From: YASAKANI RDNA4 Dev <dev@yasakani-rdna4.local>
+Date: Sun, 6 Dec 2026 12:09:48 +0900
+Subject: [PATCH 26/61] docs: 1006-token context works - prefill 195 tok/s,
+ decode 32.6 tok/s, VRAM 15.07 GiB
+
+---
+ WORKLOG.md | 25 +++++++++++++++++++++++++
+ 1 file changed, 25 insertions(+)
+
+diff --git a/WORKLOG.md b/WORKLOG.md
+index ffd98f3..bcd1976 100644
+--- a/WORKLOG.md
++++ b/WORKLOG.md
+@@ -757,3 +757,28 @@ gfx1200 で壊れている」という共通パターン。
+ - OpenAI 互換 API としての導入（未実施）
+ - Strata との正式比較（未実施）
+ - 壊れたカーネル群（`k_linear_q8_tc_prefill` / chunk64 系）自体の修正による性能回復（将来課題）
++
++### 20.1 長文脈スケーリング確認
++| T | prefill | decode | VRAM |
++|---|---|---|---|
++| 32 | 18.13 tok/s | 16.36 tok/s | 15.05 GiB |
++| 64 | 133.51 tok/s | 32.29 tok/s | 15.05 GiB |
++| 246 | 183.47 tok/s | 32.95 tok/s | 15.05 GiB |
++| **1006** | **195.16 tok/s** | **32.57 tok/s** | **15.07 GiB** |
++
++1006トークンでも安定動作。prefill は長いほど効率が上がる（18→195 tok/s）。
++decode は約 33 tok/s で一定。VRAM は 15.05〜15.07 GiB でほぼ変化なし
++（RotG4 の KV 圧縮が効いている）。
++
++**Strata 比較（既存記録値）**: 64K文脈で prefill 1168 tok/s / decode 37.1 tok/s。
++→ 本構成は decode で約 88% の性能（33 vs 37.1）、prefill は約 1/6（195 vs 1168）。
++  prefill の差は「壊れた T≥16/T≥64 TC カーネルを回避して遅い経路に降格している」ため。
++  カーネル自体を修正すれば prefill は大幅に改善する見込み。
++
++### 次の手順
++1. 4K / 8K の動作確認（さらに長い文脈）
++2. 品質検証（日本語・コード生成・長文脈での内容理解）
++3. DFlash2 の検証
++4. OpenAI 互換 API としての導入
++5. Strata との正式比較（同一プロンプト・同一条件）
++6. 壊れたカーネルの修正による prefill 性能回復（将来課題）

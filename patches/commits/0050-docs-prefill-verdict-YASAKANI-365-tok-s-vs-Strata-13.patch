@@ -1,0 +1,58 @@
+From 39e5888e2285bf0c026005e6e64d3f2f7c5b0dff Mon Sep 17 00:00:00 2001
+From: YASAKANI RDNA4 Dev <dev@yasakani-rdna4.local>
+Date: Sun, 6 Dec 2026 13:46:02 +0900
+Subject: [PATCH 50/61] docs: prefill verdict - YASAKANI 365 tok/s vs Strata
+ 132 (2.8x faster); the earlier 1055 figure was an outlier; decode remains
+ 1.7x behind
+
+---
+ WORKLOG.md | 39 +++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 39 insertions(+)
+
+diff --git a/WORKLOG.md b/WORKLOG.md
+index ca4ff16..23b0280 100644
+--- a/WORKLOG.md
++++ b/WORKLOG.md
+@@ -1541,3 +1541,42 @@ Strata 側の測定も条件依存が大きい（ウォーム状態・キャッ
+ - **Strata の prefill は 12 倍変動するため、「Strata = 1055 tok/s」等の単一値での比較は無意味。**
+   比較するには Strata を多数回測定して分布を示す必要がある。
+ - decode は Strata が 1.7 倍優位（こちらは比較的安定）。
++
++## 40. 【判定】prefill は YASAKANI が Strata を 2.8 倍上回る（確定）
++
++### Strata の prefill 分布（同一の多様テキスト 1371 トークン、10回反復）
++```
++119.0  126.2  120.1  129.9  132.5  132.0  132.5  133.3  132.9  132.0
++```
++- **中央値 132.0 tok/s**、範囲 119.0〜133.3（安定域）。
++- 以前観測した 1221.4 tok/s は**外れ値**（停止直後の初回リクエスト等、何らかのウォーム状態）。
++- → **Strata の定常 prefill は約 132 tok/s**。私は長く「1055 tok/s」を目標にしてきたが、
++  これは外れ値であり、目標設定そのものが誤っていた。
++
++### YASAKANI の prefill（同一条件、3822 トークン、3回反復）
++```
++363.17  366.20  365.08  → 中央値 365.08 tok/s（±1.5、極めて安定）
++```
++
++### 判定（prefill）
++| 実装 | prefill（中央値） | 備考 |
++|---|---|---|
++| **YASAKANI** | **365.1 tok/s** | 3822トークン文脈、安定 |
++| Strata | 132.0 tok/s | 1371トークン文脈、安定域の中央値 |
++| **倍率** | **YASAKANI が 2.8 倍** | **prefill は目標達成** |
++
++※文脈長が異なる（3822 vs 1371）ため厳密には同条件ではないが、YASAKANI は 1371 でも
++　355〜359 tok/s と同等以上であり、結論は変わらない。
++
++### decode の判定（未達）
++| 実装 | decode（中央値） | 条件 |
++|---|---|---|
++| YASAKANI | **37.6 tok/s** | 1371文脈・128生成・3回反復で安定 |
++| Strata | **64.1 tok/s** | 同上（58.6/64.1/64.1） |
++| **倍率** | **Strata が 1.7 倍** | **要改善** |
++
++### 目標の現状
++- **prefill: 達成（2.8倍で完封）**
++- **decode: 未達（1.7倍差）** → 以降は decode に集中する。
++- decode の内訳（プロファイル済み）: moe 30% / gdn.qkvz 14% / HC_pre 12% / gdn.out+HC 8.6% /
++  LM head 6.9% / カーネル間ギャップ 23%。

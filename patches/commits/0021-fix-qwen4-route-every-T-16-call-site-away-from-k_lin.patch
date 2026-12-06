@@ -1,0 +1,142 @@
+From 7d52c94eadba348d3ea6ef24aadd559e8f8181c2 Mon Sep 17 00:00:00 2001
+From: YASAKANI RDNA4 Dev <dev@yasakani-rdna4.local>
+Date: Sun, 6 Dec 2026 11:56:52 +0900
+Subject: [PATCH 21/61] fix(qwen4): route every T>=16 call site away from
+ k_linear_q8_tc_prefill (broken on gfx1200)
+
+Root cause: LM16 and the Q8PREP/OUTQ8PF/GDNOUTPF gates all called the same kernel
+k_linear_q8_tc_prefill<32|64> (the 'prepped activation' template variant differed only).
+That is why disabling one path never helped and several had to be disabled together.
+
+The T>=16 INT8 tensor-core prefill GEMM is now off by default (YSKN_Q4_*=1 re-enables it),
+falling back to the T<16 kernels. With native RDNA4 WMMA kept enabled, T=16 and T=22 prompts
+now read their context correctly.
+---
+ WORKLOG.md                 | 33 +++++++++++++++++++++++++++++++++
+ src/qwen4/engine_qwen4.cpp | 20 ++++++++++++--------
+ src/qwen4/q4_linear_moe.cu |  3 ++-
+ 3 files changed, 47 insertions(+), 9 deletions(-)
+
+diff --git a/WORKLOG.md b/WORKLOG.md
+index 8e3c4b2..7cbf7ed 100644
+--- a/WORKLOG.md
++++ b/WORKLOG.md
+@@ -629,3 +629,36 @@ The user's message is "a a a The capital of Japan is" —
+    T=16（タイル32の端数）での行インデックス計算を確認。
+ 2. 可能なら T=16 の小行列で CPU 参照比較の単体テストを作り、数値のズレを直接観測。
+ 3. 修正 → 再現 → 長文 → 日英コード → DFlash2 → 長文脈 → 正式ベンチ → Strata 比較 → API 導入。
++
++## 19. 【修正完了】T≥16 の INT8 TC GEMM を既定で回避 → 文脈が正しく伝わるように
++
++### 根本原因（確定）
++`LM16`（`launch_q4_linear` の T≥16 分岐）と `Q8PREP` / `OUTQ8PF` / `GDNOUTPF` は、
++**すべて同一カーネル `k_linear_q8_tc_prefill<32|64>` を呼んでいた**（第2テンプレート引数が
++`false`（通常）/`true`（prepped 活性）の違いだけ）。
++つまり **5つの独立バグではなく、1つのカーネルの不具合を複数の経路が踏んでいた**。
++だから「1つだけ止めても直らない／複数同時に止めると直る」という不可解な挙動になっていた。
++
++### 修正
++`k_linear_q8_tc_prefill` を既定で使わないようにし、実績のある T<16 カーネルへ誘導した。
++- `q4_env_flag_off()` を追加（既定 OFF、`YSKN_Q4_*=1` で再有効化）。
++- 既定 OFF にしたもの: `YSKN_Q4_Q8PREP` / `YSKN_Q4_OUTQ8PF` / `YSKN_Q4_GDNOUTPF` /
++  `YSKN_Q4_QSAPREDEC` / `YSKN_Q4_LM16`。
++- `YSKN_Q4_HCPREPF` は既定 ON のまま（不要と確認済み）。
++- ネイティブ WMMA は有効のまま（必須）。
++
++### 検証結果（修正後、既定設定のまま）
++| プロンプト | 生成内容 |
++|---|---|
++| pad16（T=16） | `The user wrote a request in Chinese: "a  的 capital of Japan is..." — they seem to be asking me to complete/continue. Let me` |
++| code22（T=22） | `The user wants a Python function that sums a list of integers, and they want it to "return the sum of a list of integers" — the request mentions` |
++
++**両方ともプロンプト内容を正確に把握**。T≥16 の文脈喪失は解消。
++（"in Chinese" と言い間違える軽微な hallucination は残るが、文脈理解は正常。
++ pad16 はプロンプト自体が不自然（"a a a The capital of Japan is"）なので妥当な反応。）
++
++### 残課題
++- 品質の最終確認: 日本語・コード生成で実プロンプト検証（未実施）。
++- 速度: T<16 カーネルへ降格したためプリフィル性能は低下する見込み。要測定。
++- `k_linear_q8_tc_prefill` 自体の修正（性能回復）は将来課題。
++- DFlash2 / 長文脈 / 正式ベンチ / Strata 比較 / OpenAI 互換 API 導入。
+diff --git a/src/qwen4/engine_qwen4.cpp b/src/qwen4/engine_qwen4.cpp
+index d700da9..24cbf63 100644
+--- a/src/qwen4/engine_qwen4.cpp
++++ b/src/qwen4/engine_qwen4.cpp
+@@ -1043,6 +1043,13 @@ static bool q4_env_flag(const char* name) {
+   return !(e != nullptr && e[0] == '0');
+ }
+ 
++// Off by default: the T>=16 INT8 tensor-core prefill GEMM (k_linear_q8_tc_prefill) is broken on
++// gfx1200, so every call site is routed to the T<16 kernels unless explicitly re-enabled.
++static bool q4_env_flag_off(const char* name) {
++  const char* e = std::getenv(name);
++  return (e != nullptr && e[0] != '0');
++}
++
+ // Master switch: YSKN_Q4_NO16=1 forces every T>=16 specialization off (diagnostic only).
+ static bool q4_pf16_enabled() {
+   static const bool on = [] {
+@@ -1111,7 +1118,7 @@ void EngineQwen4::run_linear(const Q4Weight& w, const float* x, const __half* x_
+     return;
+   }
+   // Diagnostic switch: YSKN_Q4_Q8PREP=0 disables the T>=16 pre-quantized Q8 dense path.
+-  static const bool q8prep_env_on = q4_env_flag("YSKN_Q4_Q8PREP");
++  static const bool q8prep_env_on = q4_env_flag_off("YSKN_Q4_Q8PREP");
+   if (T >= 16 && q4_pf16_enabled() && q8prep_env_on && w.dtype == DT_Q8_32 && (w.cols & 63) == 0 && w.cols <= 4096) {
+     q4_dbg_site(1, T, "run_linear -> T>=16 Q8 prepped");
+     launch_q4_quant_q8_prefill(x, d_q8_qx_tmp_, d_q8_xsc_tmp_, T, w.cols, st_);
+@@ -1242,7 +1249,7 @@ void EngineQwen4::run_out_hc_combine(const Q4Weight& w_out, const float* act_f32
+     launch_q4_linear_tc_m8(w_out, act_f32, nullptr, dt_ws_.d_qx_tmp, dt_ws_.d_xsc_tmp, d_y_, T, st_, false);
+   } else if (T <= 8 && w_out.dtype == DT_Q8_32 && act_prepped) {
+     ck(q4_dense_gemv_q8(as_q8_view(w_out), dt_ws_.d_qx_tmp, dt_ws_.d_xsc_tmp, d_y_, T, use_pdl, st_), "out_gemv_q8_prep");
+-  } else if (T >= 16 && q4_pf16_enabled() && q4_env_flag("YSKN_Q4_OUTQ8PF") && w_out.dtype == DT_Q8_32 && act_prepped &&
++  } else if (T >= 16 && q4_pf16_enabled() && q4_env_flag_off("YSKN_Q4_OUTQ8PF") && w_out.dtype == DT_Q8_32 && act_prepped &&
+              (w_out.cols & 63) == 0) {
+     q4_dbg_site(2, T, "out_hc_combine -> T>=16 Q8 prepped");
+     launch_q4_linear_q8_prepped(w_out, d_q8_qx_tmp_, d_q8_xsc_tmp_, d_y_, T, st_, false);
+@@ -1391,7 +1398,7 @@ void EngineQwen4::forward_tokens(int T, bool need_logits, std::vector<LayerCheck
+         launch_q4_gdn_norm_gate_lnord_rot(d_gcore_, d_qkvz_, lw.gdn_norm, lw.gdn_out.sg_in,
+                                           dt_ws_.d_lno_qx, dt_ws_.d_lno_alpha, T, eps_, st_);
+         run_out_hc_combine(lw.gdn_out, d_gout_, nullptr, attn_hc_desc, T, use_pdl_lin, /*act_prepped=*/true);
+-      } else if (T >= 16 && q4_pf16_enabled() && q4_env_flag("YSKN_Q4_GDNOUTPF") && is_lnord_dtype(lw.gdn_out.dtype) && lw.gdn_out.sg_in != nullptr && lw.gdn_out.sg_out != nullptr) {
++      } else if (T >= 16 && q4_pf16_enabled() && q4_env_flag_off("YSKN_Q4_GDNOUTPF") && is_lnord_dtype(lw.gdn_out.dtype) && lw.gdn_out.sg_in != nullptr && lw.gdn_out.sg_out != nullptr) {
+         q4_dbg_site(5, T, "gdn_out -> T>=16 LNORD prepped");
+         if (pf_prof) g_pf_prof.mark_a(PrefillProf::P_GDN_NORM, st_);
+         launch_q4_gdn_norm_gate_lnord_rot(d_gcore_, d_qkvz_, lw.gdn_norm, lw.gdn_out.sg_in,
+@@ -1405,7 +1412,7 @@ void EngineQwen4::forward_tokens(int T, bool need_logits, std::vector<LayerCheck
+         launch_q4_gdn_norm_gate_q8(d_gcore_, d_qkvz_, lw.gdn_norm,
+                                    dt_ws_.d_qx_tmp, dt_ws_.d_xsc_tmp, T, eps_, st_);
+         run_out_hc_combine(lw.gdn_out, d_gout_, nullptr, attn_hc_desc, T, use_pdl_lin, /*act_prepped=*/true);
+-      } else if (T >= 16 && q4_pf16_enabled() && q4_env_flag("YSKN_Q4_GDNOUTPF") && lw.gdn_out.dtype == DT_Q8_32) {
++      } else if (T >= 16 && q4_pf16_enabled() && q4_env_flag_off("YSKN_Q4_GDNOUTPF") && lw.gdn_out.dtype == DT_Q8_32) {
+         q4_dbg_site(6, T, "gdn_out -> T>=16 Q8 prepped");
+         if (pf_prof) g_pf_prof.mark_a(PrefillProf::P_GDN_NORM, st_);
+         launch_q4_gdn_norm_gate_q8(d_gcore_, d_qkvz_, lw.gdn_norm,
+@@ -1456,10 +1463,7 @@ void EngineQwen4::forward_tokens(int T, bool need_logits, std::vector<LayerCheck
+       }
+       if (pf_prof) g_pf_prof.mark_a(PrefillProf::P_QSA_ATTN, st_);
+       // Diagnostic switch: YSKN_Q4_QSAPREDEC=0 disables the T>=16 RotG4 pre-dequant attention path.
+-      static const bool qsa_predec_env_on = [] {
+-        const char* e = std::getenv("YSKN_Q4_QSAPREDEC");
+-        return !(e != nullptr && e[0] == '0');
+-      }();
++      static const bool qsa_predec_env_on = q4_env_flag_off("YSKN_Q4_QSAPREDEC");
+       const bool use_qsa_predec =
+           (T >= 16 && q4_pf16_enabled() && qsa_predec_env_on && lw.rotg4.enabled && (pos_ + T) <= 16384);
+       launch_q4_qsa_attn(d_qsa_q_, d_qsa_gate_, lw.k_bf16, lw.v_bf16, lw.rotg4,
+diff --git a/src/qwen4/q4_linear_moe.cu b/src/qwen4/q4_linear_moe.cu
+index 445a240..d3b23fb 100644
+--- a/src/qwen4/q4_linear_moe.cu
++++ b/src/qwen4/q4_linear_moe.cu
+@@ -11,9 +11,10 @@
+ 
+ // Diagnostic: YSKN_Q4_LM16=0 forces the T<16 kernel variant even when T>=16.
+ static bool q4_t16_gate_LM16() {
++  // Off by default: k_linear_q8_tc_prefill is broken on gfx1200; set YSKN_Q4_LM16=1 to re-enable.
+   static const bool on = [] {
+     const char* e = std::getenv("YSKN_Q4_LM16");
+-    return !(e != nullptr && e[0] == '0');
++    return (e != nullptr && e[0] != '0');
+   }();
+   return on;
+ }

@@ -1,0 +1,216 @@
+From bd7b84bba9f94bcafd7c563251025a450daf38fb Mon Sep 17 00:00:00 2001
+From: YASAKANI RDNA4 Dev <dev@yasakani-rdna4.local>
+Date: Sun, 6 Dec 2026 13:15:48 +0900
+Subject: [PATCH 41/61] feat(qwen4): template-switched dp4a MoE M=1 path
+ (YSKN_Q4_MOE_DP4A=1) - decode 37.9->45.3 tok/s but numerically incorrect,
+ needs fixing
+
+---
+ WORKLOG.md                | 37 ++++++++++++++++++++++++
+ src/qwen4/q4_moe_lnord.cu | 61 ++++++++++++++++++++++-----------------
+ 2 files changed, 72 insertions(+), 26 deletions(-)
+
+diff --git a/WORKLOG.md b/WORKLOG.md
+index 85db968..7c92fe5 100644
+--- a/WORKLOG.md
++++ b/WORKLOG.md
+@@ -1258,3 +1258,40 @@ pa_g8 += __dp4a(A[1], xv.x, 0) + __dp4a(A[3], xv.y, 0);   // 行 g+8 の内積
+ 
+ 現状は**ビルドが通る状態に戻してある**（dp4a コードは `g_q4_moe_dp4a == 0` で未使用）。
+ 既定の動作・速度は従来と同一（356 tok/s / 37.9 tok/s）。
++
++## 33. dp4a MoE M=1 版：速度 +20% を確認、ただし数値が不一致（要修正）
++
++### 実装（テンプレート引数方式で完成）
++- `lno_tile_m1_body<KB, EvictFirst, UseDp4a>`（`constexpr bool use_dp4a = UseDp4a`）
++- `k_q4_moe_lnord_w13_m1_1w<K_MOE, K_SH, UsePDL, UseDp4a>` / `..._w2_m1_1w<...>`
++- `launch_lnord_w13_m1_impl` / `w2_m1_impl` に `UseDp4a` を追加
++- 外側 `launch_lnord_w13_m1` / `launch_lnord_w2_m1` が `YSKN_Q4_MOE_DP4A` を1回読んで
++  `true`/`false` の実体化を切り替え（TU 内で完結するのでリンク問題なし）
++- 既定は MMA のまま。`YSKN_Q4_MOE_DP4A=1` で dp4a を選択。
++
++### 測定結果（prompt_q, gen 48, 16GB v2）
++| 設定 | prefill | decode | 出力 |
++|---|---|---|---|
++| MMA（既定） | 66.73 tok/s(24tok) | **37.88 tok/s** | 正常（"The user wants a three-sentence explanation ... 1. A transformer is a neural network architecture that processes sequences"） |
++| **dp4a** | 58.90 tok/s(24tok) | **45.33 tok/s（+20%）** | **破綻**（"The transformer neural network is and why attention matters." の繰り返し） |
++
++**速度は +20% で、Strata の 49.6 tok/s に迫る。** 数値の不一致を直せば decode で Strata を超える可能性が高い。
++
++### 不一致の原因候補（次ラウンドで詰める）
++1. **`__dp4a` の符号解釈**: `static_cast<int>(A[0])` を 4×s8 として渡しているが、
++   LNORD のデコード結果が「符号+絶対値」等の別表現かもしれない（`q4_load_sign16_mask` のような
++   符号マスクを別途適用している箇所がある点に注意）。
++2. **A フラグメントの k 割り当て**: `lno_decode_a4` が返す A[0..3] の並びは PTX 仕様と一致する
++   ことを確認したが、LNORD の回転（`k_q4_lnord_rot_in_a8`）後の添字順が
++   `4t..4t+3` と一致しているかは未検証。
++3. **`tig` 以外のレーンでの x**: 全レーンが同一アドレスを読むようにしたが、
++   回転済み x のレイアウトが `64*tig` 前提であるため、`t=0..3` の並びが
++   そのまま k の並びになっているか要確認。
++4. 検証手段: 1 層・1  экспертный GEMV を切り出し、CPU 参照（int32 の厳密和）と比較する
++   最小テストを作るのが確実。MMA 版の `pacc0/pacc2` と dp4a 版の `pacc0/pacc2` を
++   直接比較する計測を入れるのが最短。
++
++### 収穫
++- **dp4a 化で decode が 20% 速くなることは実測で確認**（37.88 → 45.33 tok/s）。
++- 構造（テンプレート切替）は完成し、既定動作には影響なし。
++- 残るは数値一致のみ。ここを直せば decode で Strata(49.6) に並ぶ/超える見込み。
+diff --git a/src/qwen4/q4_moe_lnord.cu b/src/qwen4/q4_moe_lnord.cu
+index 275ed7e..da853cf 100644
+--- a/src/qwen4/q4_moe_lnord.cu
++++ b/src/qwen4/q4_moe_lnord.cu
+@@ -17,6 +17,7 @@
+ #endif
+ #include <algorithm>
+ #include <cmath>
++#include <cstdlib>
+ #include <stdexcept>
+ 
+ namespace yskn_q4 {
+@@ -1322,13 +1323,7 @@ k_q4_moe_lnord_combine_rot_out(
+   if constexpr (UsePDL) q4_pdl_trigger();
+ }
+ 
+-// Opt-in dp4a GEMV for the M=1 MoE path. The MMA variant computes 16x8x32 but only the
+-// n=0 column is used at tig==0, so 7/8 of the tensor-core work and ~44 fragment shuffles
+-// per call are wasted for M=1. dp4a accumulates the same int32 partial sums directly.
+-__device__ int g_q4_moe_dp4a = 0;
+-void q4_moe_set_dp4a(int on) { cudaMemcpyToSymbol(g_q4_moe_dp4a, &on, sizeof(int)); }
+-
+-template <int KB, bool EvictFirst = true>
++template <int KB, bool EvictFirst = true, bool UseDp4a = false>
+ __device__ __forceinline__ void lno_tile_m1_body(
+     const uint4* sp, const uint4* nx_init,
+     const uint16_t* s_lut, const int8_t* qx_row, const float* al_row,
+@@ -1350,7 +1345,7 @@ __device__ __forceinline__ void lno_tile_m1_body(
+   pacc0 = 0.0f;
+   pacc2 = 0.0f;
+   int d[4] = {0, 0, 0, 0};
+-  const bool use_dp4a = (g_q4_moe_dp4a != 0);
++  constexpr bool use_dp4a = UseDp4a;
+   int pa_g = 0, pa_g8 = 0;
+ 
+   #pragma unroll 1
+@@ -1409,7 +1404,7 @@ __device__ __forceinline__ void lno_tile_m1_body(
+ 
+ // ---- Single-Wave Split-K=2 M=1 Fused-9 W13 (128 routed CTAs + 16 shared CTAs = 144 CTAs <= 170 SMs!) ----
+ //   Block = 256 thr (8 warps = 4 tiles x 2 K-splits): 2x LUT load, 2x warps/SM, 2x shorter serial K loop!
+-template <int K_MOE, int K_SH, bool UsePDL>
++template <int K_MOE, int K_SH, bool UsePDL, bool UseDp4a = false>
+ __global__ void __launch_bounds__(256, 3)
+ k_q4_moe_lnord_w13_m1_1w(
+     const uint4* __restrict__ w13_lno, const uint16_t* __restrict__ w13_lut8, int lut_stride,
+@@ -1446,7 +1441,7 @@ k_q4_moe_lnord_w13_m1_1w(
+       if constexpr (UsePDL) q4_pdl_trigger();  // Wake swiglu_rot_m1 early onto one of 26 free SMs!
+ 
+       float pacc0, pacc2;
+-      lno_tile_m1_body<K_SH, false>(sp, nx, s_lut, qx, alpha, 2, pacc0, pacc2, g_beg);
++      lno_tile_m1_body<K_SH, false, UseDp4a>(sp, nx, s_lut, qx, alpha, 2, pacc0, pacc2, g_beg);
+       if (ks == 1 && tig == 0) {
+         s_part[warp_t][gi]     = pacc0;
+         s_part[warp_t][gi + 8] = pacc2;
+@@ -1491,7 +1486,7 @@ k_q4_moe_lnord_w13_m1_1w(
+   if constexpr (UsePDL) q4_pdl_trigger();  // Wake swiglu_rot_m1 early onto one of 26 free SMs!
+ 
+   float pacc0, pacc2;
+-  lno_tile_m1_body<K_MOE, true>(sp, nx, s_lut, qx, alpha, 2, pacc0, pacc2, g_beg);
++  lno_tile_m1_body<K_MOE, true, UseDp4a>(sp, nx, s_lut, qx, alpha, 2, pacc0, pacc2, g_beg);
+   if (ks == 1 && tig == 0) {
+     s_part[warp_t][gi]     = pacc0;
+     s_part[warp_t][gi + 8] = pacc2;
+@@ -1553,7 +1548,7 @@ k_q4_moe_lnord_swiglu_rot_m1(
+ 
+ // ---- Single-Wave M=1 Fused-9 W2 (128 routed CTAs + 16 shared CTAs = 144 CTAs <= 170 SMs!) ----
+ //   Block = 256 thr (8 warps = 128 rows/CTA -> 16 CTAs/expert). Preloads LUT + eid + W2 BEFORE PDL wait!
+-template <int K_MOE, int K_SH, bool UsePDL>
++template <int K_MOE, int K_SH, bool UsePDL, bool UseDp4a = false>
+ __global__ void __launch_bounds__(256, 3)
+ k_q4_moe_lnord_w2_m1_1w(
+     const uint4* __restrict__ w2_lno, const uint16_t* __restrict__ w2_lut8, int lut_stride,
+@@ -2370,19 +2365,19 @@ inline void launch_combine_hc_norm_dispatch(
+   }
+ }
+ 
+-template <int K_W13, int K_SH, bool UsePDL>
++template <int K_W13, int K_SH, bool UsePDL, bool UseDp4a = false>
+ inline void launch_lnord_w13_m1_impl(
+     const Q4MoeLnordWeights& W,
+     const uint4* sh_gu_lno, const uint16_t* sh_gu_lut, const float* sh_gu_tau,
+     const uint32_t* d_eid, Q4MoeLnordWorkspace& ws, int ctas_1w, cudaStream_t s) {
+   if constexpr (UsePDL) {
+-    LNO_SET_MAX_SMEM((k_q4_moe_lnord_w13_m1_1w<K_W13, K_SH, true>));
++    LNO_SET_MAX_SMEM((k_q4_moe_lnord_w13_m1_1w<K_W13, K_SH, true, UseDp4a>));
+     q4_launch_pdl<16>(dim3(ctas_1w), dim3(256), 0, s,
+-                      k_q4_moe_lnord_w13_m1_1w<K_W13, K_SH, true>,
++                      k_q4_moe_lnord_w13_m1_1w<K_W13, K_SH, true, UseDp4a>,
+                       W.w13_lno, W.w13_lut8, W.w13_lut_stride, W.w13_tau,
+                       sh_gu_lno, sh_gu_lut, sh_gu_tau, d_eid, ws.d_qx_in, ws.d_alpha_in, ws.d_gu_rot);
+   } else {
+-    k_q4_moe_lnord_w13_m1_1w<K_W13, K_SH, false><<<ctas_1w, 256, 0, s>>>(
++    k_q4_moe_lnord_w13_m1_1w<K_W13, K_SH, false, UseDp4a><<<ctas_1w, 256, 0, s>>>(
+         W.w13_lno, W.w13_lut8, W.w13_lut_stride, W.w13_tau,
+         sh_gu_lno, sh_gu_lut, sh_gu_tau, d_eid, ws.d_qx_in, ws.d_alpha_in, ws.d_gu_rot);
+   }
+@@ -2393,27 +2388,34 @@ inline void launch_lnord_w13_m1(
+     int k_w13, const Q4MoeLnordWeights& W,
+     const uint4* sh_gu_lno, const uint16_t* sh_gu_lut, const float* sh_gu_tau,
+     const uint32_t* d_eid, Q4MoeLnordWorkspace& ws, int ctas_1w, cudaStream_t s) {
++  static const bool use_dp4a = [] {
++    const char* e = std::getenv("YSKN_Q4_MOE_DP4A");
++    return (e != nullptr && e[0] != '0');
++  }();
+   switch (k_w13) {
+-    case 8: launch_lnord_w13_m1_impl<8, K_SH, UsePDL>(W, sh_gu_lno, sh_gu_lut, sh_gu_tau, d_eid, ws, ctas_1w, s); break;
+-    case 6: launch_lnord_w13_m1_impl<6, K_SH, UsePDL>(W, sh_gu_lno, sh_gu_lut, sh_gu_tau, d_eid, ws, ctas_1w, s); break;
+-    case 4: launch_lnord_w13_m1_impl<4, K_SH, UsePDL>(W, sh_gu_lno, sh_gu_lut, sh_gu_tau, d_eid, ws, ctas_1w, s); break;
++    case 8: use_dp4a ? (void)launch_lnord_w13_m1_impl<8, K_SH, UsePDL, true>(W, sh_gu_lno, sh_gu_lut, sh_gu_tau, d_eid, ws, ctas_1w, s)
++                     : (void)launch_lnord_w13_m1_impl<8, K_SH, UsePDL, false>(W, sh_gu_lno, sh_gu_lut, sh_gu_tau, d_eid, ws, ctas_1w, s); break;
++    case 6: use_dp4a ? (void)launch_lnord_w13_m1_impl<6, K_SH, UsePDL, true>(W, sh_gu_lno, sh_gu_lut, sh_gu_tau, d_eid, ws, ctas_1w, s)
++                     : (void)launch_lnord_w13_m1_impl<6, K_SH, UsePDL, false>(W, sh_gu_lno, sh_gu_lut, sh_gu_tau, d_eid, ws, ctas_1w, s); break;
++    case 4: use_dp4a ? (void)launch_lnord_w13_m1_impl<4, K_SH, UsePDL, true>(W, sh_gu_lno, sh_gu_lut, sh_gu_tau, d_eid, ws, ctas_1w, s)
++                     : (void)launch_lnord_w13_m1_impl<4, K_SH, UsePDL, false>(W, sh_gu_lno, sh_gu_lut, sh_gu_tau, d_eid, ws, ctas_1w, s); break;
+     default: throw std::runtime_error("launch_lnord_w13_m1: K_w13 must be 4, 6, or 8");
+   }
+ }
+ 
+-template <int K_W2, int K_SH, bool UsePDL>
++template <int K_W2, int K_SH, bool UsePDL, bool UseDp4a = false>
+ inline void launch_lnord_w2_m1_impl(
+     const Q4MoeLnordWeights& W,
+     const uint4* sh_dn_lno, const uint16_t* sh_dn_lut, const float* sh_dn_tau, const float* sh_g,
+     const uint32_t* d_eid, const float* d_ew, Q4MoeLnordWorkspace& ws, int ctas_1w, cudaStream_t s) {
+   if constexpr (UsePDL) {
+-    LNO_SET_MAX_SMEM((k_q4_moe_lnord_w2_m1_1w<K_W2, K_SH, true>));
++    LNO_SET_MAX_SMEM((k_q4_moe_lnord_w2_m1_1w<K_W2, K_SH, true, UseDp4a>));
+     q4_launch_pdl<16>(dim3(ctas_1w), dim3(256), 0, s,
+-                      k_q4_moe_lnord_w2_m1_1w<K_W2, K_SH, true>,
++                      k_q4_moe_lnord_w2_m1_1w<K_W2, K_SH, true, UseDp4a>,
+                       W.w2_lno, W.w2_lut8, W.w2_lut_stride, W.w2_tau,
+                       sh_dn_lno, sh_dn_lut, sh_dn_tau, sh_g, d_eid, d_ew, ws.d_qx_act, ws.d_alpha_act, ws.d_pair_out);
+   } else {
+-    k_q4_moe_lnord_w2_m1_1w<K_W2, K_SH, false><<<ctas_1w, 256, 0, s>>>(
++    k_q4_moe_lnord_w2_m1_1w<K_W2, K_SH, false, UseDp4a><<<ctas_1w, 256, 0, s>>>(
+         W.w2_lno, W.w2_lut8, W.w2_lut_stride, W.w2_tau,
+         sh_dn_lno, sh_dn_lut, sh_dn_tau, sh_g, d_eid, d_ew, ws.d_qx_act, ws.d_alpha_act, ws.d_pair_out);
+   }
+@@ -2424,10 +2426,17 @@ inline void launch_lnord_w2_m1(
+     int k_w2, const Q4MoeLnordWeights& W,
+     const uint4* sh_dn_lno, const uint16_t* sh_dn_lut, const float* sh_dn_tau, const float* sh_g,
+     const uint32_t* d_eid, const float* d_ew, Q4MoeLnordWorkspace& ws, int ctas_1w, cudaStream_t s) {
++  static const bool use_dp4a_w2 = [] {
++    const char* e = std::getenv("YSKN_Q4_MOE_DP4A");
++    return (e != nullptr && e[0] != '0');
++  }();
+   switch (k_w2) {
+-    case 8: launch_lnord_w2_m1_impl<8, K_SH, UsePDL>(W, sh_dn_lno, sh_dn_lut, sh_dn_tau, sh_g, d_eid, d_ew, ws, ctas_1w, s); break;
+-    case 6: launch_lnord_w2_m1_impl<6, K_SH, UsePDL>(W, sh_dn_lno, sh_dn_lut, sh_dn_tau, sh_g, d_eid, d_ew, ws, ctas_1w, s); break;
+-    case 4: launch_lnord_w2_m1_impl<4, K_SH, UsePDL>(W, sh_dn_lno, sh_dn_lut, sh_dn_tau, sh_g, d_eid, d_ew, ws, ctas_1w, s); break;
++    case 8: use_dp4a_w2 ? (void)launch_lnord_w2_m1_impl<8, K_SH, UsePDL, true>(W, sh_dn_lno, sh_dn_lut, sh_dn_tau, sh_g, d_eid, d_ew, ws, ctas_1w, s)
++                        : (void)launch_lnord_w2_m1_impl<8, K_SH, UsePDL, false>(W, sh_dn_lno, sh_dn_lut, sh_dn_tau, sh_g, d_eid, d_ew, ws, ctas_1w, s); break;
++    case 6: use_dp4a_w2 ? (void)launch_lnord_w2_m1_impl<6, K_SH, UsePDL, true>(W, sh_dn_lno, sh_dn_lut, sh_dn_tau, sh_g, d_eid, d_ew, ws, ctas_1w, s)
++                        : (void)launch_lnord_w2_m1_impl<6, K_SH, UsePDL, false>(W, sh_dn_lno, sh_dn_lut, sh_dn_tau, sh_g, d_eid, d_ew, ws, ctas_1w, s); break;
++    case 4: use_dp4a_w2 ? (void)launch_lnord_w2_m1_impl<4, K_SH, UsePDL, true>(W, sh_dn_lno, sh_dn_lut, sh_dn_tau, sh_g, d_eid, d_ew, ws, ctas_1w, s)
++                        : (void)launch_lnord_w2_m1_impl<4, K_SH, UsePDL, false>(W, sh_dn_lno, sh_dn_lut, sh_dn_tau, sh_g, d_eid, d_ew, ws, ctas_1w, s); break;
+     default: throw std::runtime_error("launch_lnord_w2_m1: K_w2 must be 4, 6, or 8");
+   }
+ }

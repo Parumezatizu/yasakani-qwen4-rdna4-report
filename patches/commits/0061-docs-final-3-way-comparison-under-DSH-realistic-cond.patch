@@ -1,0 +1,47 @@
+From 3b3989c0904cb28200826c800b47d696ca9439d9 Mon Sep 17 00:00:00 2001
+From: YASAKANI RDNA4 Dev <dev@yasakani-rdna4.local>
+Date: Sun, 6 Dec 2026 14:22:08 +0900
+Subject: [PATCH 61/61] docs: final 3-way comparison under DSH-realistic
+ conditions - Strata 7600ms, YASAKANI 14611ms, llama.cpp ROCm 42041ms;
+ objective not met and alternatives exhausted
+
+---
+ WORKLOG.md | 28 ++++++++++++++++++++++++++++
+ 1 file changed, 28 insertions(+)
+
+diff --git a/WORKLOG.md b/WORKLOG.md
+index 33092bb..9eeba69 100644
+--- a/WORKLOG.md
++++ b/WORKLOG.md
+@@ -1831,3 +1831,31 @@ E llama_model_load: error loading model: check_tensor_dims: tensor 'per_layer_to
+ ### 次ラウンド
+ `UD-IQ4_XS` の完全セットで `-lzm` + 部分オフロードを試し、実測でこの結論を確認する
+ （駄目なら llama.cpp 経路は打ち切り、報告に確定させる）。
++
++### 48.3 【確定】llama.cpp ROCm は 16GB では大幅に遅い（3者比較完成）
++`UD-IQ4_XS` の完全セット（00001+00002 = 29.84GB）で llama-server (ROCm) を起動 → **起動成功**。
++DSH 風条件（system+user, 65プロンプトトークン, 512生成, temperature 0, 3回）で測定:
++
++| 実装 | wall 中央値 | prefill | decode | 備考 |
++|---|---|---|---|---|
++| **Strata** | **7,600 ms** | **119.4** | **67.8** | 本番稼働中 |
++| YASAKANI | 14,611 ms | 81.6 | 37.1 | LNORD |
++| llama.cpp ROCm | **42,041 ms** | 24.0 | **12.2** | 29.84GB→部分オフロード |
++
++- llama.cpp は **Strata の 5.5 倍遅い**。29.84GB が 16GB VRAM に収まらず、大量に CPU オフロード
++  されるため。`-ngl 99` 指定でも自動フィットで大半が CPU に落ちる。
++- **16GB という制約下では、PLE をホストRAMに置いて 15.07GiB に収める YASAKANI の設計が正しく、
++  GGUF 経路は構造的に不利**であることが実測で確定。
++
++### 最終結論（当機 RX 9060 XT 16GB / gfx1200）
++| 指標 | YASAKANI | Strata | 判定 |
++|---|---|---|---|
++| prefill（長文脈 3.8K） | 365〜378 | 132 | **YASAKANI 2.8倍** |
++| prefill（短文脈 65） | 81.6 | 119.4 | Strata 1.46倍 |
++| decode | 37.1 | 67.8 | Strata 1.83倍 |
++| DSH 実用 wall | 14,611 ms | 7,600 ms | **Strata 1.92倍** |
++
++- **目標「prefill・decode 両方で Strata を超える」は未達。**
++- prefill は長文脈限定で勝つ。decode は一貫して負ける。
++- 代替手段（GGUF+llama.cpp ROCm）は 5.5 倍遅く、選択肢にならない。
++- decode を超えるには **LNORD デコードのカーネル再設計**が必要だが、ユーザー指示により中断中。

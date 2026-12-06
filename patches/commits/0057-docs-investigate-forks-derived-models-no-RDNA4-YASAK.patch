@@ -1,0 +1,36 @@
+From 8302d70c37cd723264665ad5ff127aa0d823cf83 Mon Sep 17 00:00:00 2001
+From: YASAKANI RDNA4 Dev <dev@yasakani-rdna4.local>
+Date: Sun, 6 Dec 2026 14:12:25 +0900
+Subject: [PATCH 57/61] docs: investigate forks/derived models - no RDNA4
+ YASAKANI fork; Qwen4 has an official llama.cpp/GGUF path that bypasses LNORD
+
+---
+ WORKLOG.md | 18 ++++++++++++++++++
+ 1 file changed, 18 insertions(+)
+
+diff --git a/WORKLOG.md b/WORKLOG.md
+index 432edf7..33f4c32 100644
+--- a/WORKLOG.md
++++ b/WORKLOG.md
+@@ -1730,3 +1730,21 @@ mode=dflash2  draft_n=1736  draft_n_accepted=3  decode=0.91 tok/s
+ **1736 回ドラフトして 3 回しか当たらない（受理率 0.17%）。decode は 0.91 tok/s で、
+ --no-draft 時の 37 tok/s に対して約 1/40。** DFlash2 は AMD 経路では実用にならない。
+ → **`--no-draft` を必須**とする（既定で無効にすべき）。
++
++## 47. フォーク・派生モデルの調査
++
++### 分かったこと
++1. **RDNA4 対応の YASAKANI フォークは見つからなかった**（公式リポジトリとリリースのみ）。
++2. **Qwen4-35B-A3B には llama.cpp / GGUF の公式導線がある**（unsloth の `UD-Q4_K_XL`）。
++   llama.cpp は MTP 併用で RTX 4090 上 178 tok/s との報告。Ollama / vLLM FP8 も存在。
++   → **LNORD を経由しない実行経路**であり、今回の律速（LNORD の LUT デコード）を根本的に回避できる。
++3. ただし当機には既に `C:\AI\qwen4\bin\vulkan-x64\llama-server.exe` があり、
++   過去測定では Vulkan の decode は 18.6〜22.5 tok/s（8K〜64K）と Strata の 64 より遅い。
++   → GPU が違うため 4090 の数値は当てにならない。
++4. GitHub の `gfx1200` トピックに RDNA4/Vulkan・MoE residency・量子化を扱う Rust プロジェクトがある。
++
++### 評価
++- 「YASAKANI の LNORD を最適化し続ける」より、**GGUF(Q4_K)+llama.cpp 系で同じモデルを動かす**方が
++  理論上は近道（LNORD の LUT 律速を丸ごと回避）。ただし当機の Vulkan 実測は Strata より遅く、
++  ROCm/HIP 版 llama.cpp のビルドが必要になる可能性がある。
++- これは「YASAKANI の最適化」ではなく**実行基盤の乗り換え**であり、目的関数が変わる。

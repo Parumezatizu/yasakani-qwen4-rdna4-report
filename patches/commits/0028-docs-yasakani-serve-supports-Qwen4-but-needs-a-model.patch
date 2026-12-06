@@ -1,0 +1,36 @@
+From 11eae502abcae101120536f1c3345462e11f4357 Mon Sep 17 00:00:00 2001
+From: YASAKANI RDNA4 Dev <dev@yasakani-rdna4.local>
+Date: Sun, 6 Dec 2026 12:12:05 +0900
+Subject: [PATCH 28/61] docs: yasakani serve supports Qwen4 but needs a model
+ folder with yasakani.json
+
+---
+ WORKLOG.md | 18 ++++++++++++++++++
+ 1 file changed, 18 insertions(+)
+
+diff --git a/WORKLOG.md b/WORKLOG.md
+index 9038d3d..294b5e5 100644
+--- a/WORKLOG.md
++++ b/WORKLOG.md
+@@ -810,3 +810,21 @@ YASAKANI は VRAM を **15.07 GiB** 使用する。RX 9060 XT の総 VRAM は 15
+ 1. `yasakani serve` を port 18096 で起動し、`/health` と `/v1/chat/completions` を検証。
+ 2. 同一プロンプトで YASAKANI と Strata の応答品質・速度を逐次比較。
+ 3. 比較表を WORKLOG に記録し、導入の最終判断材料とする。
++
++### 21.1 API 導入の具体手順（判明分）
++- `python -m yasakani serve` が Qwen4 に対応している（`cli.py` に Qwen4 専用モジュール群:
++  `qwen4_native.py` / `qwen4_runner.py` / `qwen4_tokenizer.py` / `qwen4_gpu_plan.py`、
++  `_add_qwen4_args()` で専用オプションを追加）。
++- ただし CLI は **モデル「フォルダ」**（`yasakani.json` に `architecture: qwen4_moe` を持つ）を要求する。
++  現状 `C:\AI\yasakani-rdna4\models\` はフラットなファイル配置（.yskn / .ple4 / dflash2）で
++  `yasakani.json` が無い。→ **モデルフォルダを作る必要がある**。
++  関連関数: `_qwen4_folder_meta()`, `_qwen4_resolve_files()`, `is_qwen4_folder()`。
++
++### 次ラウンドの手順（API 導入）
++1. `C:\AI\yasakani-rdna4\models\qwen4-35b-a3b-quality-16gb-v2\` を作り、
++   既存の .yskn / .ple4 / dflash2 を参照する `yasakani.json` を書く
++   （`_qwen4_folder_meta` / `_qwen4_resolve_files` の期待キーを読んで合わせる）。
++2. Strata 停止 → `python -m yasakani serve --model <folder> --max-ctx 8192 --parallel 1`
++   を port 18096 で起動 → `/health` と `/v1/chat/completions` を検証。
++3. YASAKANI を停止 → Strata 復帰 → `/health` 200 を確認。
++4. 同一プロンプトで品質・速度を逐次比較し、比較表を記録。

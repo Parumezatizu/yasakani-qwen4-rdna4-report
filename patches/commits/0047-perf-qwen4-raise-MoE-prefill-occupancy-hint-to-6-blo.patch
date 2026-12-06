@@ -1,0 +1,67 @@
+From 4643d45e09ed8a9227ddc04f6365756f3cd7cc44 Mon Sep 17 00:00:00 2001
+From: YASAKANI RDNA4 Dev <dev@yasakani-rdna4.local>
+Date: Sun, 6 Dec 2026 13:35:49 +0900
+Subject: [PATCH 47/61] perf(qwen4): raise MoE prefill occupancy hint to 6
+ blocks/SM (+0.6% prefill, within noise); flag that decode measurements are
+ not reproducible and need a better methodology
+
+---
+ WORKLOG.md                | 25 +++++++++++++++++++++++++
+ src/qwen4/q4_moe_lnord.cu |  4 ++--
+ 2 files changed, 27 insertions(+), 2 deletions(-)
+
+diff --git a/WORKLOG.md b/WORKLOG.md
+index 858d22d..f462fd8 100644
+--- a/WORKLOG.md
++++ b/WORKLOG.md
+@@ -1434,3 +1434,28 @@ prefill の 37%（moe.routed）が改善する見込み。
+   インデックス再計算が必要。`__launch_bounds__` の第2引数（blocks/SM）を上げて
+   レジスタ割り当てを絞るだけでも改善する可能性がある。
+ - 次ラウンドでカーネル本体の warp 前提を確認してから着手する。
++
++### 37.2 占有度ヒントの変更と、decode 測定の再現性問題
++`k_q4_moe_lnord_prefill_w13` / `_w2` の `__launch_bounds__(128, 4)` を `(128, 6)` に変更
++（SMEM は 8.5KiB のみで占有度はレジスタ律速のため、レジスタ割り当てを絞って blocks/SM を増やす狙い。
++意味論には影響しない）。
++
++| 測定 | prefill | decode |
++|---|---|---|
++| UW=8（前回） | 343.19 | **34.31** |
++| UW=8 + lb6（今回） | **345.27** | **21.31** |
++
++- prefill は +0.6%（誤差範囲）。有意な改善とは言えない。
++- **decode が 34.31 → 21.31 と大きく変動**。しかも launch_bounds の変更は prefill カーネルのみに
++  作用するはずで、decode カーネルには影響しない。
++- 同一コード・同一条件でも 21.68 / 34.31 / 21.31 とばらつく。
++  → **現在の decode 測定（gen=32、1回のみ）は再現性が不足しており、性能判断に使えない。**
++
++### 測定手法の改善が必要（次ラウンドの最優先）
++1. decode は **128 トークン以上**生成して測る（短いとウォームアップ・N-gram の影響が大きい）。
++2. **各条件 3 回以上**測定し中央値を採る。
++3. 出力トークン列の一致（同一性）も併記する。
++4. GPU クロック・温度の影響を排除するため、測定前に短いウォームアップを入れる。
++
++この測定系を作り直さないと「改善した/していない」の判断を誤る（実際、前ラウンドの
++「+58%」も再現しない可能性がある）。まず測定系を固める。
+diff --git a/src/qwen4/q4_moe_lnord.cu b/src/qwen4/q4_moe_lnord.cu
+index bedf3a7..3cc2485 100644
+--- a/src/qwen4/q4_moe_lnord.cu
++++ b/src/qwen4/q4_moe_lnord.cu
+@@ -797,7 +797,7 @@ k_q4_moe_lnord_grouped(
+ //   4) Dynamic CTA-uniform `n_nb = (ng + 7) >> 3` (1..4): skips empty zero-padded MMAs!
+ // ============================================================================
+ template <int K>
+-__global__ void __launch_bounds__(128, 4)
++__global__ void __launch_bounds__(128, 6)
+ k_q4_moe_lnord_prefill_w13(
+     const uint4* __restrict__ lno_all,
+     const uint16_t* __restrict__ lut8_all, int lut_stride,
+@@ -992,7 +992,7 @@ k_q4_moe_lnord_prefill_w13(
+ }
+ 
+ template <int K>
+-__global__ void __launch_bounds__(128, 4)
++__global__ void __launch_bounds__(128, 6)
+ k_q4_moe_lnord_prefill_w2(
+     const uint4* __restrict__ lno_all,
+     const uint16_t* __restrict__ lut8_all, int lut_stride,

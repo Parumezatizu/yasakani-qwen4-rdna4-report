@@ -1,0 +1,35 @@
+From dda1aef9bec5614cbdd139b37f8fa86a262e1663 Mon Sep 17 00:00:00 2001
+From: YASAKANI RDNA4 Dev <dev@yasakani-rdna4.local>
+Date: Sun, 6 Dec 2026 11:45:16 +0900
+Subject: [PATCH 16/61] docs: LM16=0 turns the T=16 breakdown into fluent
+ English - k_linear_q8_tc_prefill implicated
+
+---
+ WORKLOG.md | 17 +++++++++++++++++
+ 1 file changed, 17 insertions(+)
+
+diff --git a/WORKLOG.md b/WORKLOG.md
+index d9cdf21..8abdeac 100644
+--- a/WORKLOG.md
++++ b/WORKLOG.md
+@@ -522,3 +522,20 @@ powershell -ExecutionPolicy Bypass -File C:\AI\yasakani-rdna4\run_exclusive.ps1
+ **エンジン側の T≥16 分岐を全無効化しても直らない**（ネイティブ WMMA でも同じ）。
+ 残る候補はカーネル側 T=16 閾値（`YSKN_Q4_LN16=0` / `YSKN_Q4_LM16=0`）と、
+ T=16 でグリッド形状が変わる共通カーネル。
++
++### 18.2 ネイティブ WMMA 環境でのカーネル側ゲート検証（pad16, T=16）
++| 設定 | 生成結果 |
++|---|---|
++| なし | `，别慌。\n\n最近翻到一本老书，叫《中国审计史》…`（中国語・破綻） |
++| `LN16=0`（LNORD dense を Tタイル8 に降格） | `，别慌。…`（変化なし） |
++| **`LM16=0`（`k_linear_q8_tc_prefill` を T<16 経路に降格）** | **`ing data on the internet is a common practice for many researchers and businesses alike.`**（流暢な英語に改善するが、プロンプトの回答ではない） |
++
++**`k_linear_q8_tc_prefill`（`launch_q4_linear` の T≥16 INT8 TC GEMM）が少なくとも部分的に壊れている**ことが示唆される。
++LM16=0 で「中国語の無関係文」→「流暢な英語の無関係文」に変わる＝このカーネルが文脈を破壊している。
++ただし依然として正答（Tokyo）にはならないため、**他にも壊れた経路がある**可能性が高い。
++
++### 次ラウンド
++1. `LM16=0 + LN16=0 + NO16=1` の同時指定で正答に近づくか。
++2. `k_linear_q8_tc_prefill<32>` を単体で呼ぶテストを作り、T=16 の小行列で CPU 参照と比較（確実）。
++   疑わしいのは T タイル 32 の端数処理（T=16 は 32 未満なので半分が無効行）。
++3. 修正後、再現 → 長文 → 日英コード → DFlash2 → 長文脈 → 正式ベンチ → Strata 比較 → API 導入。

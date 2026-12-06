@@ -1,0 +1,127 @@
+From 041ab01c8aa332956825e6008fecf7af4027f679 Mon Sep 17 00:00:00 2001
+From: YASAKANI RDNA4 Dev <dev@yasakani-rdna4.local>
+Date: Sun, 6 Dec 2026 09:08:27 +0900
+Subject: [PATCH 03/61] docs: update WORKLOG with sw_mma integration and
+ bench_restore script
+
+---
+ WORKLOG.md | 109 +++++++++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 109 insertions(+)
+ create mode 100644 WORKLOG.md
+
+diff --git a/WORKLOG.md b/WORKLOG.md
+new file mode 100644
+index 0000000..97a9195
+--- /dev/null
++++ b/WORKLOG.md
+@@ -0,0 +1,109 @@
++# YASAKANI RDNA4 / gfx1200 移植 作業ログ
++
++更新: 2026-12-05（セッション継続分）
++
++## 完了した作業
++
++### 1. HIP compat shim の拡張（CUDA→HIP 変換）
++- **`src/hip/compat/cuda_fp4.h`**（新規）: CUDA `<cuda_fp4.h>` の E2M1/E4M3 変換をソフトウェア実装で提供。
++  ROCm 7.14 の `<hip/hip_fp4.h>` は MSVC host stdlib と競合（constexpr 配列初期化 / signbit テンプレート）するため、
++  自前のビット操作実装にした。
++- **`src/hip/compat/cuda_fp8.h`**: `__nv_fp8_e4m3` に float からのコンストラクタ（saturating RNE）を追加。
++- **`src/hip/compat/cuda_runtime.h`**:
++  - `HIP_DISABLE_WARP_SYNC_BUILTINS` を各 shim の先頭に移動（ROCm 7 の `__activemask` 衝突回避）。
++  - `cudaLaunchAttribute` / `cudaLaunchConfig_t` / `cudaLaunchKernelEx` を追加（AMD は PDL がないため通常の launch にフォールバック）。
++  - `cudaEventRecordExternal` / `cudaEventRecordWithFlags` を追加。
++  - `cudaSharedmemCarveout*` を HIP の `hipFuncCache*` にマップ。
++- **`src/hip/compat/cuda_fp16.h`** / **`cuda_bf16.h`**: `HIP_DISABLE_WARP_SYNC_BUILTINS` を先頭に移動。
++
++### 2. Qwen4 エンジンの PTX → AMD 変換
++ガードなしの PTX（load/store/atomic/fence）に `#if defined(__HIP_PLATFORM_AMD__)` 分岐を追加:
++- **`src/qwen4/q4_quant_dev.cuh`**: `q4_ldro_f4/s8`、`q4_ldca_*`、`q4_ldcg_*`、`q4_ld_evict_*`、`q4_ldcs_u2`、`q4_stcs_f32`、`q4_ldl2pf_f32`、`q4_gpu_barrier`、`q4_launch_pdl`。
++- **`src/qwen4/q4_dense_turbo.cu`**: `dt_ldca_*`、`dt_ldcg_*`、`dt_ld_acq_u32`、`dt_gpu_barrier`、`dt_ldl2pf/u2`、atom.acq_rel/st.release/st.relaxed/ld.acquire。
++- **`src/qwen4/q4_moe_turbo.cu`**: `ldro_u16`（`ld.global.nc.u16`）。
++- **`src/qwen4/q4_linear_moe.cu`**: `k_linear_tc_gemm` の BF16 Tensor Core MMA を AMD 用ソフトウェア GEMV に置換
++  （各 lane が担当する出力 r0/r1 × トークン tg*8+2*tid4/+1 を global 重みから計算。v2 LNORD パックはこの経路を実行時に使わないため compile-and-fallback）。
++- **`src/qwen4/q4_moe_lnord.cu`**: `std::memcpy`（device code）を `reinterpret_cast` に置換。
++- **`src/qwen4/q4_vision.hpp`**: `CUstream_st* cudaStream_t` の独自 typedef を HIP では shim に委譲。
++
++ガード付きの PTX（mma.sync、griddepcontrol、createpolicy、ldmatrix、cp.async）は AMD で空スタブになる
++（結果は正しいが TC/PDL 最適無効）。これは許容（v2 は LNORD MoE のため NVFP4/TC 経路を実行時に使わない）。
++
++### 3. CMake ビルドシステム
++- **`CMakeLists.txt`**: `YSKN_WITH_QWEN4=ON` + `YSKN_HIP=ON` の経路を追加。
++  - `.cu` / `engine_qwen4.cpp` / `qwen4_capi.cpp` / `qwen4_cli.cpp` を `-x hip` でコンパイル。
++  - `--rocm-device-lib-path=${ROCM_ROOT}/lib/llvm/amdgcn/bitcode` を明示（Windows SDK レイアウトで `--rocm-path` だけでは不十分）。
++  - `amdhip64` リンク、`--hip-link`、rpath 設定。
++
++### 4. Windows でのビルド成功
++- `C:\AI\yasakani-rdna4\build-gfx1200\bin\yskn_qwen4.dll`（6.6MB）を生成。
++- 依存: `amdhip64_7.dll`、`KERNEL32.dll`、`MSVCP140.dll`、`VCRUNTIME140.dll`。
++- GPU 確認: `hipInfo` で AMD Radeon RX 9060 XT（15.92GB VRAM、gfx1200、wave32）を認識。
++
++## 完了した作業（続き）
++
++### 5. 実機ロード＆ベンチマーク成功（gfx1200 / RX 9060 XT 16GB）
++- **モデルダウンロード完了**: `qwen4-35b-a3b-quality-16gb-v2.yskn`（14.59GB）、`qwen4.ple4`（9.83GB）、`q4_dflash2_q8.yskn`（0.39GB）を `C:\AI\yasakani-rdna4\models\` に配置。
++- **`--no-graph` でロード成功**: VRAM 15.07–15.09 GiB、Host PLE 9.83 GiB、KV=RotG4-256、MoE=LNORD、HC=Q8、Head=Q8。ロード時間 109–174秒。
++- **CUDA Graph は AMD で失敗**（unspecified launch failure）ため `--no-graph` が必須。
++- **`lno_mma_s8` の AMD 版を実装**（`q4_moe_lnord.cu`）: NVIDIA の `mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32` を
++  software emulation（lane 間 shuffle で A/B fragment を集約）で再現。空スタブだと結果が誤りかつ compiler が
++  kernel を最適化できず launch failure になるため。この実装は各 MMA で 128 shuffle するため非常に遅いが、
++  **動作確認用**として機能。
++- **ベンチマーク結果（ctx=32、graph=0、RotG4）**:
++  - Prefill 32 tok: 855.48 ms（37.4 tok/s）
++  - Decode 8 tok: 594.02 ms（13.5 tok/s）
++  - VRAM: 15.09 GiB
++- Strata 比（64K: prefill 1168 tok/s、decode 37.1 tok/s）より大幅に遅いが、これは software emulation のため。
++
++## 完了した作業（続き）
++
++### 6. MMA スタブの全数調査と software emulation 実装（2026-12-06）
++- **空スタブの全数調査完了**: v2 16GB ランタイムパスで使われる MMA スタブを特定。
++  - `q4_moe_lnord.cu:lno_mma_s8` (m16n8k32 s8) — MoE fused9 で使用。**既実装（インライン emulation）**。
++  - `q4_dense_turbo.cu:dt_lno_mma_s8` (m16n8k32 s8) — dense GEMV lnord で使用。**空スタブ→sw_mma.h で実装**。
++  - `q4_lnord_dense.cu:lnod_mma_s8` (m16n8k32 s8) — dense linear M>8 で使用。**空スタブ→sw_mma.h で実装**。
++  - `q4_qsa_rotg4.cu:qsa_mma_m16n8k16_bf16` (m16n8k16 bf16) — QSA attention で使用。**空スタブ→sw_mma.h で実装**。
++  - `q4_dense_turbo.cu:dt_mma_m16n8k16_f16` (m16n8k16 f16) — HC pre TC m8 で使用。**空スタブ→sw_mma.h で実装**。
++  - `q4_dflash2.cu:dfl_mma_*` — DFlash2 専用（v2 デフォルトでは OFF）。**sw_mma.h で実装**。
++  - `k_dt_hc_down_inj_2k` / `k_dt_hc_up_mix_2k` — MMA 不使用（スカラー/ベクトル GEMV）。安全。
++- **`src/hip/compat/sw_mma.h`（新規）**: PTX ISA v9.4 の fragment layout に基づき、
++  m16n8k32 s8 / m16n8k16 f16 / m16n8k16 bf16 のソフトウェア実装を提供。
++  - s8: lane 間 `__shfl_sync` で A/B fragment を集約し、32 step のドット積を計算。
++  - f16/bf16: 同様に 16 step。bf16 は shim の `__nv_bfloat162.x/.y` を使用。
++- **重要な発見**: `sw_mma.h` の s8 版を `q4_moe_lnord.cu` に適用すると、6 トークン生成後に
++  `unspecified launch failure` が発生。インライン版の同じロジックの emulation は正常動作。
++  原因は未特定だが、MoE パスではインライン版を維持し、他ファイルでは sw_mma.h を使用する方針にした。
++- **検証結果**: `--gen 8` で 8 トークン生成成功（frontier=27283, tokens: 83,318,318,307,307,8,220,307）。
++  クラッシュなし。ただし出力の正しさは CPU 参照との比較で未検証。
++- **コミット**: c81812c `feat(hip): add sw_mma.h software MMA + wire into dense/lnord/qsa/dflash2`
++
++### 7. 検証・復旧スクリプト作成（2026-12-06）
++- **`bench_restore.ps1`**: 本番 Strata の停止→リソース解放確認→ベンチマーク→開発プロセス終了→Strata 復旧→API ヘルスチェック
++  を自動化。ベンチマーク失敗・タイムアウト時も必ず復旧処理を実行。DSH セッション・認証情報は維持。
++  - `status` / `full` / `bench-only` / `restore-only` モード。
++  - リソースしきい値チェック（FreePhys ≥ 4GB）。
++  - ベンチマークタイムアウト（デフォルト 600s）と強制終了。
++  - 状態ファイル `bench_state.json` への保存。
++
++## 進行中の作業
++- `sw_mma.h` s8 版のバグ調査（MoE パスで delayed launch failure）。
++- CPU 参照実装との logits 比較による正当性検証。
++- RDNA4 ネイティブ WMMA / integer dot product への置換。
++- より長いコンテキスト（8K/32K/64K）のベンチマーク。
++- DFlash2 on/off 比較。
++
++## 次のステップ
++1. `sw_mma.h` s8 バグの原因特定と修正。
++2. CPU 参照との parity check（少数トークンの logits 比較）。
++3. RDNA4 native MMA（rocWMMA / v_dot_s32_s32_s32）への置き換え検討。
++4. CUDA Graph の AMD 対応。
++5. 8K/32K/64K ベンチマーク（正式、排他 GPU）。
++6. Strata との正式比較。
++
++## 未確認事項
++- `sw_mma.h` s8 版のバグ原因（MoE パスでの delayed launch failure）。
++- 全 MMA software emulation の出力正しさ（CPU 参照未比較）。
++- CUDA Graph の AMD での動作（現状は失敗）。
++- DFlash2 / PLE offload の AMD での動作（未検証）。
++- NVFP4/MXFP8 経路の AMD 動作（v2 では使われない）。
+\ No newline at end of file

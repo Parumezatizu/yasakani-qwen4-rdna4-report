@@ -1,0 +1,97 @@
+From 323f370a3379c0b7342c99c263b66dbcf44dcd02 Mon Sep 17 00:00:00 2001
+From: YASAKANI RDNA4 Dev <dev@yasakani-rdna4.local>
+Date: Sun, 6 Dec 2026 11:19:02 +0900
+Subject: [PATCH 08/61] feat(qwen4): add --inject-seq; record that sequential
+ injection also fails past ~16 tokens
+
+Sequential one-token-at-a-time injection reproduces the same breakdown as batched
+prefill for a 22-token prompt, so the defect is not prefill-path specific but scales
+with total context length. Sharp logits do not imply correct generation.
+---
+ WORKLOG.md              | 35 +++++++++++++++++++++++++++++++++++
+ src/qwen4/qwen4_cli.cpp | 15 +++++++++++++--
+ 2 files changed, 48 insertions(+), 2 deletions(-)
+
+diff --git a/WORKLOG.md b/WORKLOG.md
+index 0b2b294..251b22f 100644
+--- a/WORKLOG.md
++++ b/WORKLOG.md
+@@ -291,3 +291,38 @@ HuggingFace `yasakani-dev/Qwen4-35B-A3B-YASAKANI` から**必要なファイル
+ ### 11.5 注意（運用）
+ - エンジン実機テストは必ず `run_exclusive.ps1` 経由（Strata と GPU を奪い合うと
+   `unspecified launch failure` になる）。全試行で復帰とヘルス確認を実施済み。
++
++## 12. H1 の検証結果（逐次投入）— 棄却
++
++`qwen4_cli --inject-seq`（`prefill(1個)` の後 `decode_one` で1トークンずつ投入）を追加し、
++22トークンのコードプロンプトで生成を検証した。
++
++- 結果: `as\nWrite a  3 5  5  5  5  5...` → **逐次投入でも破綻**（プロンプトを再生し始める）。
++- 逐次側 logits は尖っていた（argmax 13 / 15.36）が、**生成内容は誤り**。
++  つまり「logits が尖っている＝正しい」ではない。**H1 は棄却**。
++
++### 確定した描像
++一括プリフィル / 逐次投入の**両方**が、総コンテキスト長が約 16 を超えると破綻する。
++→ 原因は「プリフィル経路」ではなく、**トークン数（＝KV に積まれた位置数）に依存する共通処理**。
++
++### 残る有力候補（次ラウンドで検証）
++1. **位置エンコーディング (mRoPE / pos)** が pos ≥ 16 で誤っている。
++   `d_mrope_pos3` 経路と、`forward_tokens` に渡す位置の作り方を精査。
++2. **RotG4 KV の書き込み/読み出し**が pos ≥ 16 で壊れる（bf16 KV でも破綻するため
++   rotg4 固有ではないが、KV 書き込みコードは共通）。
++3. **QSA の sparse index 選択**（`max_groups_cap`, `k_qsa_idx_topk512`）が長さ依存で誤る。
++4. `kTmax` 以外の固定長バッファ（16 要素前提の配列・マスク）の off-by-one。
++
++### 次ラウンドの手順
++1. 内容に依存しない検証: 「one two three ... ten」等の続き生成で、
++   総トークン数 14 / 16 / 20 を作り、eleven と続くかを確認（境界の内容非依存性を確認）。
++2. `--dump-logits` と `--logits-bisect` を併用し、pos 15→16 で logits が壊れるかを
++   同一末尾トークンで比較（H4 の交絡を排除）。
++3. mRoPE の pos 依存コードを読み、pos ≥ 16 で分岐・剰余・マスクが変わる箇所を探す。
++4. 修正後: 再現ケース → 長文 → 日英コード → DFlash2 → 長文脈 → 正式ベンチ → Strata 比較。
++
++### 成果物（この時点）
++- 計測: `--logits-bisect`, `YSKN_Q4_LAYER_RMS`, `YSKN_Q4_DBG_DISPATCH`,
++  `YSKN_Q4_NO16`, `YSKN_Q4_PF_CAP`, `--inject-seq`
++- 排他運用: `run_exclusive.ps1`（停止→実行→必ず復帰→health 200 確認、全試行で成功）
++- 本番 Strata: 復帰済み・HTTP 200
+diff --git a/src/qwen4/qwen4_cli.cpp b/src/qwen4/qwen4_cli.cpp
+index d584573..357eb3f 100644
+--- a/src/qwen4/qwen4_cli.cpp
++++ b/src/qwen4/qwen4_cli.cpp
+@@ -30,6 +30,7 @@ int main(int argc, char** argv) {
+   int bench_steps = 0;
+   int bench_prompt = 64;
+   int do_gen = 0;
++  bool inject_seq = false;
+ 
+   for (int i = 1; i < argc; ++i) {
+     std::string a = argv[i];
+@@ -52,6 +53,7 @@ int main(int argc, char** argv) {
+     else if (a == "--dump-logits" && i + 1 < argc) dump_logits_path = argv[++i];
+     else if (a == "--prompt-file" && i + 1 < argc) prompt_file = argv[++i];
+     else if (a == "--logits-bisect" && i + 1 < argc) bisect_prefix = argv[++i];
++    else if (a == "--inject-seq") inject_seq = true;
+     else if (a == "--bisect-n" && i + 1 < argc) bisect_max_n = std::stoi(argv[++i]);
+   }
+   if (model_path.empty() || ple_path.empty()) {
+@@ -356,8 +358,17 @@ int main(int argc, char** argv) {
+         prompt = {248045, 1, 2, 3, 4, 5};
+       }
+       std::printf("\n=== Generation smoke test (%d tokens) ===\n", do_gen);
+-      int32_t tok = eng.prefill(prompt);
+-      std::printf("  frontier=%d\n", tok);
++      int32_t tok;
++      if (inject_seq) {
++        // Feed the prompt one token at a time (prefill 1, then decode_one) instead of a batched prefill.
++        tok = eng.prefill(std::vector<int32_t>(prompt.begin(), prompt.begin() + 1));
++        for (size_t i = 1; i < prompt.size(); ++i)
++          tok = eng.decode_one(prompt[i], use_graph, /*update_draft=*/true);
++        std::printf("  [inject-seq] fed %zu tokens sequentially, frontier=%d\n", prompt.size(), tok);
++      } else {
++        tok = eng.prefill(prompt);
++        std::printf("  frontier=%d\n", tok);
++      }
+       for (int i = 0; i < do_gen; ++i) {
+         tok = eng.decode_one(tok, use_graph, /*update_draft=*/true);
+         std::printf("  gen[%d]=%d\n", i, tok);

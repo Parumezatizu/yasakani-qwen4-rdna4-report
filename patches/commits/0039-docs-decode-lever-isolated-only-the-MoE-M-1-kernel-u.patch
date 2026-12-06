@@ -1,0 +1,54 @@
+From a272ee56ac18d4d176a0b3e5e93f157329f80409 Mon Sep 17 00:00:00 2001
+From: YASAKANI RDNA4 Dev <dev@yasakani-rdna4.local>
+Date: Sun, 6 Dec 2026 13:06:13 +0900
+Subject: [PATCH 39/61] docs: decode lever isolated - only the MoE M=1 kernel
+ uses MMA (dense LNORD already uses dp4a); design for an opt-in dp4a variant
+
+---
+ WORKLOG.md | 36 ++++++++++++++++++++++++++++++++++++
+ 1 file changed, 36 insertions(+)
+
+diff --git a/WORKLOG.md b/WORKLOG.md
+index 28d3a67..16ea1be 100644
+--- a/WORKLOG.md
++++ b/WORKLOG.md
+@@ -1187,3 +1187,39 @@ gdn.qkvz+ab（14%）も同じ構造なので同時に効く。
+ 4. 効果測定は `--profile` の moe.w13+w2 / gdn.qkvz+ab の us/call で行う。
+ 
+ これはカーネル新規実装を伴うため、1 ラウンドでは終わらない。段階的に進める。
++
++## 31. decode 最適化の核心を特定：MoE M=1 だけが MMA 経路
++
++### 切り分け結果（決定的）
++| 経路 | T=1 の実装 | dp4a 使用 |
++|---|---|---|
++| dense LNORD（GDN qkvz / gdn.out 等） | `k_dt_gemv_lnord*`（`q4_dense_turbo.cu`） | **あり（12箇所）** |
++| **MoE LNORD（w13 + w2）** | `k_q4_moe_lnord_m1<K,IsW2,...>`（`q4_moe_lnord.cu`） | **なし（0箇所）** |
++
++つまり **decode 時間の 30%（moe.w13+w2 = 7.54ms/token）だけが、M=1 なのに MMA を使っている**。
++MMA（m16n8k32）は M=16 前提なので、M=1 では計算の 7/8 を捨て、
++さらに 1 回あたり約 44 命令のフラグメント変換（A 8 + B 4 + D 32 シャッフル）を払う。
++
++### dp4a 版の設計（既存コードを手本にできる）
++dense 側の実装は単純で、
++```cpp
++d = __dp4a(w0.x, x0.x, d);  d = __dp4a(w0.y, x0.y, d);  ... （8回で uint4 ペア1組）
++```
++LNORD のトレリス・デコード部（`NU=K/2`, `T_C=12-K`, `TS=3K-12`, `PM`, `TM`, `carry_e` 等）は
++`k_q4_moe_lnord_m1` と `k_dt_gemv_lnord` で**同一の式**を使っているため、デコード部分は流用できる。
++差分は「デコード後の積和を MMA で行うか dp4a で行うか」だけ。
++
++### 実装方針（安全第一）
++1. `k_q4_moe_lnord_m1` に **dp4a 版を opt-in で追加**（`YSKN_Q4_MOE_DP4A=1` で選択）。
++   既定は現行 MMA のままにして、既知の安定構成を壊さない。
++2. 検証: 同一プロンプトで MMA 版と dp4a 版の生成トークン列が一致することを確認
++   （`--logits-bisect` 相当の比較、または生成列の完全一致）。
++3. 速度: `--profile` の `moe.w13+w2` us/call が 188us からどこまで下がるかで判定。
++4. 期待値: decode の 30% が対象。1.5倍速くなれば 7.54ms → 5.0ms、全体 25.1 → 22.6ms、
++   39.9 → 44 tok/s。2倍なら 21.3ms → 47 tok/s で Strata(49.6) にほぼ並ぶ。
++
++### 注意（リスク）
++- M=1 のリダクション（レーン間のK分割）を MMA 前提から dp4a 前提に組み替える必要がある。
++- 数値は整数演算なので**ビット一致**が期待できる（順序を保てば）。順序が変わると
++  int32 の和は可換なので一致する（オーバーフローしない限り）。
++- 失敗しても既定は MMA のままなので、既存の動作・速度には影響しない。

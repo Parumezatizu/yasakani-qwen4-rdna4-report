@@ -1,0 +1,355 @@
+From 836e86917cf3344a99b92289aadbb177781b57cf Mon Sep 17 00:00:00 2001
+From: YASAKANI RDNA4 Dev <dev@yasakani-rdna4.local>
+Date: Sun, 6 Dec 2026 11:12:29 +0900
+Subject: [PATCH 07/61] feat(qwen4): add prefill-vs-decode logits bisect and
+ T>=16 dispatch instrumentation
+
+- qwen4_cli: --logits-bisect compares batch prefill(T=N) against prefill(1)+decode_one
+  for the same token prefix, from a clean reset each time, reporting logit deltas and
+  top-8 candidates; YSKN_Q4_LAYER_RMS prints per-layer RMS.
+- engine: YSKN_Q4_DBG_DISPATCH traces which T>=16 branch fires; YSKN_Q4_NO16 forces all
+  T>=16 specializations off; YSKN_Q4_PF_CAP clamps the prefill chunk size.
+- Verified with these that disabling every T>=16 specialization does not fix the T=16
+  prefill collapse, and that clamping chunks to <=15 does not fix it either.
+
+Known open bug: batch prefill from ~16 tokens produces flat logits on gfx1200.
+---
+ WORKLOG.md                 | 68 ++++++++++++++++++++++++++++
+ src/qwen4/engine_qwen4.cpp | 51 +++++++++++++++++----
+ src/qwen4/q4_qsa_rotg4.cu  |  9 +++-
+ src/qwen4/qwen4_cli.cpp    | 93 ++++++++++++++++++++++++++++++++++++++
+ 4 files changed, 212 insertions(+), 9 deletions(-)
+
+diff --git a/WORKLOG.md b/WORKLOG.md
+index 88b00d7..0b2b294 100644
+--- a/WORKLOG.md
++++ b/WORKLOG.md
+@@ -223,3 +223,71 @@ HuggingFace `yasakani-dev/Qwen4-35B-A3B-YASAKANI` から**必要なファイル
+   `status` = HTTP 200 / `/health` = 200 を確認済み。
+ - **GPU を奪い合うと必ず `unspecified launch failure` になる**。以後、エンジン実機テストは
+   Strata 停止（独占）状態でのみ実施する。
++
++---
++
++## 11. 一括プリフィル破綻の切り分け（続き・2026-12-06 夜）
++
++### 11.1 追加した計測機能（再現コマンド付き）
++- `qwen4_cli --logits-bisect <tag> --bisect-n <N> --prompt-file <json>`
++  同一トークン列の先頭 N 個について、**(A) 一括プリフィル T=N** と
++  **(B) prefill(1個) + decode_one×(N-1)** を毎回 `reset()` した空状態から実行し、
++  サンプリング前 logits の差（neq件数 / maxdiff / meandiff / argmax と上位8候補）を出力する。
++- `YSKN_Q4_LAYER_RMS=1` … 一括側の層別 RMS を出力（`prefill(ids,&chks)` の `LayerChecksum.rms`）。
++- `YSKN_Q4_DBG_DISPATCH=1` … 各 T で実際にどの分岐が走ったかを1回だけ出力（`[disp] site=.. T=..`）。
++- `YSKN_Q4_NO16=1` … **全 T≥16 専用分岐を一括無効化**するマスタースイッチ。
++- `YSKN_Q4_PF_CAP=<n>` … プリフィルのチャンク上限を強制（例: 15 で全チャンクを T≤15 に収める）。
++- 排他運用ラッパー `C:\AI\yasakani-rdna4\run_exclusive.ps1`
++  （Strata 停止 → タイムアウト付き実行 → **finally で必ず Strata 復帰** → `/health` 200 確認）。
++  実行例:
++  ```
++  powershell -ExecutionPolicy Bypass -File C:\AI\yasakani-rdna4\run_exclusive.ps1 `
++    -Tag t1 -EnvName YSKN_Q4_NO16 -EnvVal 1 -EnvName2 YSKN_Q4_LAYER_RMS -EnvVal2 1 `
++    -CliArgs "--model ..\..\models\qwen4-35b-a3b-quality-16gb-v2.yskn --ple ..\..\models\qwen4.ple4 ``
++               --max-ctx 512 --kv-rotg4 --no-graph --prompt-file ..\..\prompt_code22.json ``
++               --logits-bisect x --bisect-n 16" -TimeoutSec 600
++  ```
++  全試行で終了後に `FINAL HEALTH: OK (200)` を確認済み。
++
++### 11.2 確定した事実
++1. 一括 prefill の logits 最大値（22トークンのコードプロンプト）:
++   N=13→12.29, N=14→13.58, N=15→12.73 と健全。**N=16 で 7.21 に低下（平坦化）**。
++2. **T≥16 で実際に走る分岐（`[disp]` で実測）**: site=3 `hc_pre` prefill /
++   site=1 `run_linear` Q8 prepped / site=6 `gdn_out` Q8 prepped /
++   site=2 `out_hc_combine` Q8 prepped / site=4 `qsa_attn` TC prefill。
++   さらに `sh_down`(engine_qwen4.cpp:1633) にも T≥16 分岐あり。
++3. **`YSKN_Q4_NO16=1` で site=1..6 の出力が 0 件になることを確認**（スイッチ有効の証明）が、
++   その状態でも N=16 の logits は平坦（argmax=27704, 4.749）、生成も破綻（`yn/log/w/o/o/o/...`）。
++   → **T≥16 の専用分岐は原因ではない**（完全に除外）。
++4. `YSKN_Q4_Q8PREP=0` / `OUTQ8PF=0` / `GDNOUTPF=0` / `QSA_TC=0` は logits が**完全一致**
++   （＝専用経路とフォールバックが同じ結果を出す＝どちらも正しい）。
++   `HCPREPF=0` のみ結果が変わる（HC pre prefill とフォールバックが不一致）が、平坦化は直らない。
++5. **`YSKN_Q4_PF_CAP=15`（全チャンクを T≤15 に）でも破綻**（`310,1103,314,198` の反復）。
++   → 「T≥16 の一括プリフィルだけ」が原因ではない。22トークンは 15+7 の2チャンクになり、
++   2チャンク目は `pos_=15`（pos_>0 からの prefill）になるため、**マルチチャンク/pos_>0 も要検証**。
++6. `--kv-bf16` でも破綻（内容は変わる）→ RotG4 KV 固有ではない。
++7. 一括 vs 逐次は **N=2 から差が出る**（VERDICT=2）。ただし QSA の sparse index 選択が
++   バッチと逐次で変わり得るため、これ自体は「バッチが壊れている証拠」にはならない。
++
++### 11.3 未確定（仮説）
++- H1: 逐次 `decode_one` 連鎖の方が正しく、一括 prefill が壊れている。→ **次に確認すべき最有力**。
++  検証方法: `prefill([ids[0]])` の後 `decode_one(ids[1..N-1])` で投入し、その状態から生成して
++  内容が正しいかを確認する（現状の bisect は logits 比較のみで生成検証がない）。
++- H2: `pos_ > 0` から始まる prefill（2チャンク目以降）が壊れている。
++- H3: T に依存してグリッド/共有メモリが変わる共通カーネル（`k_qsa_attn_gqa8_split_pdl`
++  `dim3(2,n_splits,T)`、`k_qsa_attn_combine_pdl` `dim3(16,T)`、`launch_q4_gdn_state` 等）に
++  T=16 以上で顕在化する不具合がある。
++- H4: 層別 RMS の N 間比較は**最終トークンが違う**ため交絡している（N=15 の末尾は 74455
++  "assistant"、N=16 は 198 "\n"）。同一末尾トークンでの比較に作り直す必要がある。
++
++### 11.4 次の手順（優先順）
++1. H1 の検証（逐次投入で生成させ、内容が正しいか）。正しければ「一括 prefill 限定の不具合」が確定。
++2. H2 の検証（`--prompt-file` に 20 トークンを与え `PF_CAP=15` で 2チャンクにし、
++   1チャンク目のみ（15トークン）の生成と比較）。
++3. H4 を解消した層別比較（同一末尾トークンで N を変える）。
++4. 上記で層が特定できたら該当カーネルを AMD 向けに精査。
++5. 修正後: 同一再現ケース → より長い入力 → 日英コードの実プロンプト → DFlash2 → 長文脈 → 正式ベンチ。
++
++### 11.5 注意（運用）
++- エンジン実機テストは必ず `run_exclusive.ps1` 経由（Strata と GPU を奪い合うと
++  `unspecified launch failure` になる）。全試行で復帰とヘルス確認を実施済み。
+diff --git a/src/qwen4/engine_qwen4.cpp b/src/qwen4/engine_qwen4.cpp
+index 427b979..34fd815 100644
+--- a/src/qwen4/engine_qwen4.cpp
++++ b/src/qwen4/engine_qwen4.cpp
+@@ -1043,6 +1043,30 @@ static bool q4_env_flag(const char* name) {
+   return !(e != nullptr && e[0] == '0');
+ }
+ 
++// Master switch: YSKN_Q4_NO16=1 forces every T>=16 specialization off (diagnostic only).
++static bool q4_pf16_enabled() {
++  static const bool on = [] {
++    const char* e = std::getenv("YSKN_Q4_NO16");
++    return !(e != nullptr && e[0] != '0' && e[0] != '\0');
++  }();
++  return on;
++}
++
++// One-shot dispatch trace: YSKN_Q4_DBG_DISPATCH=0 disables, otherwise prints which branch each T takes once.
++static void q4_dbg_site(int site, int T, const char* what) {
++  static bool seen[32][130] = {};
++  static int on = -1;
++  if (on < 0) {
++    const char* e = std::getenv("YSKN_Q4_DBG_DISPATCH");
++    on = (e != nullptr && e[0] == '0') ? 0 : 1;
++  }
++  if (!on) return;
++  if (site < 0 || site >= 32 || T < 0 || T >= 130) return;
++  if (seen[site][T]) return;
++  seen[site][T] = true;
++  std::printf("[disp] site=%d T=%d %s\n", site, T, what);
++}
++
+ void EngineQwen4::run_linear(const Q4Weight& w, const float* x, const __half* x_h, float* y, int T, bool use_pdl,
+                              bool lnord_pre_rotated) {
+   if (is_lnord_dtype(w.dtype)) {
+@@ -1088,7 +1112,8 @@ void EngineQwen4::run_linear(const Q4Weight& w, const float* x, const __half* x_
+   }
+   // Diagnostic switch: YSKN_Q4_Q8PREP=0 disables the T>=16 pre-quantized Q8 dense path.
+   static const bool q8prep_env_on = q4_env_flag("YSKN_Q4_Q8PREP");
+-  if (T >= 16 && q8prep_env_on && w.dtype == DT_Q8_32 && (w.cols & 63) == 0 && w.cols <= 4096) {
++  if (T >= 16 && q4_pf16_enabled() && q8prep_env_on && w.dtype == DT_Q8_32 && (w.cols & 63) == 0 && w.cols <= 4096) {
++    q4_dbg_site(1, T, "run_linear -> T>=16 Q8 prepped");
+     launch_q4_quant_q8_prefill(x, d_q8_qx_tmp_, d_q8_xsc_tmp_, T, w.cols, st_);
+     launch_q4_linear_q8_prepped(w, d_q8_qx_tmp_, d_q8_xsc_tmp_, y, T, st_, false);
+     return;
+@@ -1132,7 +1157,8 @@ void EngineQwen4::run_hc_pre(const Q4Weight& down, const Q4Weight* inj_opt, cons
+   }
+   // Diagnostic switch: YSKN_Q4_HCPREPF=0 disables the T>=16 HC pre prefill path.
+   static const bool hcprepf_env_on = q4_env_flag("YSKN_Q4_HCPREPF");
+-  if (T >= 16 && hcprepf_env_on) {
++  if (T >= 16 && q4_pf16_enabled() && hcprepf_env_on) {
++    q4_dbg_site(3, T, "hc_pre -> T>=16 prefill");
+     if ((down.dtype == DT_NVFP4 && up.dtype == DT_NVFP4 && Hn_h != nullptr) ||
+         (down.dtype == DT_Q8_32 && up.dtype == DT_Q8_32 && Hn_qx != nullptr && Hn_xsc != nullptr)) {
+       launch_q4_hc_pre_prefill(down, inj_opt, up, Hn, Hn_h, Hn_qx, Hn_xsc,
+@@ -1216,8 +1242,9 @@ void EngineQwen4::run_out_hc_combine(const Q4Weight& w_out, const float* act_f32
+     launch_q4_linear_tc_m8(w_out, act_f32, nullptr, dt_ws_.d_qx_tmp, dt_ws_.d_xsc_tmp, d_y_, T, st_, false);
+   } else if (T <= 8 && w_out.dtype == DT_Q8_32 && act_prepped) {
+     ck(q4_dense_gemv_q8(as_q8_view(w_out), dt_ws_.d_qx_tmp, dt_ws_.d_xsc_tmp, d_y_, T, use_pdl, st_), "out_gemv_q8_prep");
+-  } else if (T >= 16 && q4_env_flag("YSKN_Q4_OUTQ8PF") && w_out.dtype == DT_Q8_32 && act_prepped &&
++  } else if (T >= 16 && q4_pf16_enabled() && q4_env_flag("YSKN_Q4_OUTQ8PF") && w_out.dtype == DT_Q8_32 && act_prepped &&
+              (w_out.cols & 63) == 0) {
++    q4_dbg_site(2, T, "out_hc_combine -> T>=16 Q8 prepped");
+     launch_q4_linear_q8_prepped(w_out, d_q8_qx_tmp_, d_q8_xsc_tmp_, d_y_, T, st_, false);
+   } else if (T == 1 && w_out.dtype == DT_NVFP4 && act_h && w_out.cols == 4096) {
+     ck(q4_dense_gemv_nvfp4(as_nvfp4_view(w_out), act_h, d_y_, 1, use_pdl, st_), "out_gemv_nvfp4");
+@@ -1364,7 +1391,8 @@ void EngineQwen4::forward_tokens(int T, bool need_logits, std::vector<LayerCheck
+         launch_q4_gdn_norm_gate_lnord_rot(d_gcore_, d_qkvz_, lw.gdn_norm, lw.gdn_out.sg_in,
+                                           dt_ws_.d_lno_qx, dt_ws_.d_lno_alpha, T, eps_, st_);
+         run_out_hc_combine(lw.gdn_out, d_gout_, nullptr, attn_hc_desc, T, use_pdl_lin, /*act_prepped=*/true);
+-      } else if (T >= 16 && q4_env_flag("YSKN_Q4_GDNOUTPF") && is_lnord_dtype(lw.gdn_out.dtype) && lw.gdn_out.sg_in != nullptr && lw.gdn_out.sg_out != nullptr) {
++      } else if (T >= 16 && q4_pf16_enabled() && q4_env_flag("YSKN_Q4_GDNOUTPF") && is_lnord_dtype(lw.gdn_out.dtype) && lw.gdn_out.sg_in != nullptr && lw.gdn_out.sg_out != nullptr) {
++        q4_dbg_site(5, T, "gdn_out -> T>=16 LNORD prepped");
+         if (pf_prof) g_pf_prof.mark_a(PrefillProf::P_GDN_NORM, st_);
+         launch_q4_gdn_norm_gate_lnord_rot(d_gcore_, d_qkvz_, lw.gdn_norm, lw.gdn_out.sg_in,
+                                           d_lnord_qx_, d_lnord_al_, T, eps_, st_);
+@@ -1377,7 +1405,8 @@ void EngineQwen4::forward_tokens(int T, bool need_logits, std::vector<LayerCheck
+         launch_q4_gdn_norm_gate_q8(d_gcore_, d_qkvz_, lw.gdn_norm,
+                                    dt_ws_.d_qx_tmp, dt_ws_.d_xsc_tmp, T, eps_, st_);
+         run_out_hc_combine(lw.gdn_out, d_gout_, nullptr, attn_hc_desc, T, use_pdl_lin, /*act_prepped=*/true);
+-      } else if (T >= 16 && q4_env_flag("YSKN_Q4_GDNOUTPF") && lw.gdn_out.dtype == DT_Q8_32) {
++      } else if (T >= 16 && q4_pf16_enabled() && q4_env_flag("YSKN_Q4_GDNOUTPF") && lw.gdn_out.dtype == DT_Q8_32) {
++        q4_dbg_site(6, T, "gdn_out -> T>=16 Q8 prepped");
+         if (pf_prof) g_pf_prof.mark_a(PrefillProf::P_GDN_NORM, st_);
+         launch_q4_gdn_norm_gate_q8(d_gcore_, d_qkvz_, lw.gdn_norm,
+                                    d_q8_qx_tmp_, d_q8_xsc_tmp_, T, eps_, st_);
+@@ -1432,7 +1461,7 @@ void EngineQwen4::forward_tokens(int T, bool need_logits, std::vector<LayerCheck
+         return !(e != nullptr && e[0] == '0');
+       }();
+       const bool use_qsa_predec =
+-          (T >= 16 && qsa_predec_env_on && lw.rotg4.enabled && (pos_ + T) <= 16384);
++          (T >= 16 && q4_pf16_enabled() && qsa_predec_env_on && lw.rotg4.enabled && (pos_ + T) <= 16384);
+       launch_q4_qsa_attn(d_qsa_q_, d_qsa_gate_, lw.k_bf16, lw.v_bf16, lw.rotg4,
+                          sparse_now ? d_sel_idx_ : nullptr, d_pos0_, T, max_ctx_,
+                          d_qsa_pm_, d_qsa_pl_, d_qsa_po_, d_qsa_out_, d_qsa_out_h_, st_,
+@@ -1610,7 +1639,7 @@ void EngineQwen4::forward_tokens(int T, bool need_logits, std::vector<LayerCheck
+           if (pf_prof) g_pf_prof.mark_b(st_);
+           if (pf_prof) g_pf_prof.mark_a(PrefillProf::P_MOE_SHARED, st_);
+           run_linear(lw.sh_gu, d_x_, d_x_h_, d_sh_gu_, T, use_pdl_lin);
+-          if (T >= 16 && lw.sh_down.dtype == DT_Q8_32) {
++          if (T >= 16 && q4_pf16_enabled() && lw.sh_down.dtype == DT_Q8_32) {
+             launch_q4_shared_swiglu_q8(d_sh_gu_, d_q8_qx_tmp_, d_q8_xsc_tmp_, T, 512, lw.sh_gu_contiguous, st_);
+             launch_q4_linear_q8_prepped(lw.sh_down, d_q8_qx_tmp_, d_q8_xsc_tmp_, d_sh_out_, T, st_, false);
+           } else {
+@@ -1744,7 +1773,13 @@ int32_t EngineQwen4::prefill(const std::vector<int32_t>& ids, std::vector<LayerC
+     if (cancel_flag_.load(std::memory_order_relaxed)) {
+       throw std::runtime_error("EngineQwen4::prefill cancelled");
+     }
+-    const int cap = (pos_ + kTmax > 2051) ? idx_chunk_cap : kTmax;
++    // Diagnostic/workaround: YSKN_Q4_PF_CAP>0 clamps the prefill chunk size (e.g. 15 keeps every chunk in the T<16 range).
++    static const int pf_cap_env = [] {
++      const char* e = std::getenv("YSKN_Q4_PF_CAP");
++      return (e != nullptr) ? std::atoi(e) : 0;
++    }();
++    int cap = (pos_ + kTmax > 2051) ? idx_chunk_cap : kTmax;
++    if (pf_cap_env > 0 && pf_cap_env < cap) cap = pf_cap_env;
+     const int T = std::min(cap, N - off);
+     const bool is_last = (off + T == N);
+     ck(cudaMemcpyAsync(d_ids_, ids.data() + off, T * sizeof(int32_t), cudaMemcpyHostToDevice, st_), "prefill ids");
+diff --git a/src/qwen4/q4_qsa_rotg4.cu b/src/qwen4/q4_qsa_rotg4.cu
+index 860fe7a..f85fa84 100644
+--- a/src/qwen4/q4_qsa_rotg4.cu
++++ b/src/qwen4/q4_qsa_rotg4.cu
+@@ -1177,7 +1177,14 @@ void launch_q4_qsa_attn(
+     const char* e = std::getenv("YSKN_Q4_QSA_TC");
+     return !(e != nullptr && e[0] == '0');
+   }();
+-  if (T >= 16 && qsa_tc_on) {
++  static const bool no16 = [] {
++    const char* e = std::getenv("YSKN_Q4_NO16");
++    return (e != nullptr && e[0] != '0');
++  }();
++  if (T >= 16 && qsa_tc_on && !no16) {
++    if (const char* e = std::getenv("YSKN_Q4_DBG_DISPATCH")) {
++      if (e[0] != '0') std::printf("[disp] site=4 T=%d qsa_attn -> T>=16 TC prefill\n", T);
++    }
+     if (rotg4.enabled && k_dec_scratch && v_dec_scratch && host_ctx_len > 0) {
+       k_qsa_rotg4_decode_all_kv<<<dim3(2, (host_ctx_len + 3) / 4), 128, 0, s>>>(
+           rotg4, max_ctx, host_ctx_len, k_dec_scratch, v_dec_scratch);
+diff --git a/src/qwen4/qwen4_cli.cpp b/src/qwen4/qwen4_cli.cpp
+index 3a22e3e..d584573 100644
+--- a/src/qwen4/qwen4_cli.cpp
++++ b/src/qwen4/qwen4_cli.cpp
+@@ -18,6 +18,8 @@ int main(int argc, char** argv) {
+   std::setvbuf(stdout, nullptr, _IONBF, 0);
+   std::setvbuf(stderr, nullptr, _IONBF, 0);
+   std::string model_path, ple_path, ref_json, dflash2_path, dflash_prompt_json, dump_logits_path, prompt_file;
++  std::string bisect_prefix;
++  int bisect_max_n = 16;
+   int max_ctx = 32768;
+   bool use_rotg4 = true;
+   bool use_graph = true;
+@@ -49,6 +51,8 @@ int main(int argc, char** argv) {
+     else if (a == "--gen" && i + 1 < argc) do_gen = std::stoi(argv[++i]);
+     else if (a == "--dump-logits" && i + 1 < argc) dump_logits_path = argv[++i];
+     else if (a == "--prompt-file" && i + 1 < argc) prompt_file = argv[++i];
++    else if (a == "--logits-bisect" && i + 1 < argc) bisect_prefix = argv[++i];
++    else if (a == "--bisect-n" && i + 1 < argc) bisect_max_n = std::stoi(argv[++i]);
+   }
+   if (model_path.empty() || ple_path.empty()) {
+     std::fprintf(stderr, "Usage: qwen4_cli --model <file.yq4> --ple <file.ple8|.ple4> [--dflash2 <file.yskn>] [--max-ctx 32768] [--kv-bf16|--kv-rotg4] [--verify-ref ref_dump.json] [--bench 128] [--bench-prompt 512]\n");
+@@ -250,6 +254,95 @@ int main(int argc, char** argv) {
+       if (do_profile_m8) {
+         eng.profile_verify_m8(16);
+       }
++    } else if (!bisect_prefix.empty()) {
++      // Batch prefill vs sequential decode_one: compare the pre-sampling logits for the same token prefix.
++      std::ifstream pf(prompt_file);
++      auto pj = nlohmann::json::parse(pf);
++      const auto ids = pj.at("prompt_ids").get<std::vector<int32_t>>();
++      const int max_n = std::min<int>(int(ids.size()), bisect_max_n);
++      std::printf("\n=== Logits bisect: batch prefill(T=N) vs sequential decode_one x N ===\n");
++      std::printf("  prompt ids (%zu):", ids.size());
++      for (size_t k = 0; k < ids.size() && k < 32; ++k) std::printf(" %d", ids[k]);
++      std::printf("\n");
++
++      auto topk = [](const std::vector<float>& v, int k, std::vector<int>& idx, std::vector<float>& val) {
++        idx.clear(); val.clear();
++        for (int t = 0; t < k; ++t) {
++          int best = -1; float bv = -3.4e38f;
++          for (size_t j = 0; j < v.size(); ++j) {
++            if (std::find(idx.begin(), idx.end(), int(j)) != idx.end()) continue;
++            if (v[j] > bv) { bv = v[j]; best = int(j); }
++          }
++          if (best < 0) break;
++          idx.push_back(best); val.push_back(bv);
++        }
++      };
++
++      int first_bad = -1;
++      for (int N = 1; N <= max_n; ++N) {
++        std::vector<int32_t> pre(ids.begin(), ids.begin() + N);
++        // A: one batch prefill of N tokens
++        eng.reset();
++        std::vector<LayerChecksum> chks;
++        eng.prefill(pre, &chks);
++        std::vector<float> la;
++        eng.get_logits(la);
++        const char* rms_env = std::getenv("YSKN_Q4_LAYER_RMS");
++        if (rms_env != nullptr && rms_env[0] != '0' && N >= 14) {
++          std::printf("        [layer rms N=%d]", N);
++          for (const auto& lc : chks) std::printf(" L%d:%.4f", lc.layer, lc.rms);
++          std::printf("\n");
++        }
++        // B: prefill 1 token, then feed the remaining N-1 tokens one at a time
++        eng.reset();
++        eng.prefill(std::vector<int32_t>(ids.begin(), ids.begin() + 1));
++        for (int i = 1; i < N; ++i) eng.decode_one(ids[i], /*use_graph=*/false, /*update_draft=*/false);
++        std::vector<float> lb;
++        eng.get_logits(lb);
++
++        if (la.size() != lb.size()) {
++          std::printf("N=%2d ERROR size %zu vs %zu\n", N, la.size(), lb.size());
++          break;
++        }
++        size_t neq = 0, worst = 0; double maxd = 0.0, sumd = 0.0;
++        for (size_t j = 0; j < la.size(); ++j) {
++          const double d = std::fabs(double(la[j]) - double(lb[j]));
++          if (d > 0.0) ++neq;
++          if (d > maxd) { maxd = d; worst = j; }
++          sumd += d;
++        }
++        std::vector<int> ia, ib; std::vector<float> va, vb;
++        topk(la, 8, ia, va); topk(lb, 8, ib, vb);
++        std::printf("N=%2d neq=%zu/%zu maxdiff=%.6e at=%zu meandiff=%.3e argmax A=%d(%.4f) B=%d(%.4f)%s\n",
++                    N, neq, la.size(), maxd, worst, sumd / double(la.size()),
++                    ia.empty() ? -1 : ia[0], va.empty() ? 0.f : va[0],
++                    ib.empty() ? -1 : ib[0], vb.empty() ? 0.f : vb[0],
++                    (neq == 0) ? "  [IDENTICAL]" : "");
++        if (neq != 0) {
++          if (first_bad < 0) first_bad = N;
++          std::printf("        A top8:");
++          for (size_t t = 0; t < ia.size(); ++t) std::printf(" %d:%.4f", ia[t], va[t]);
++          std::printf("\n        B top8:");
++          for (size_t t = 0; t < ib.size(); ++t) std::printf(" %d:%.4f", ib[t], vb[t]);
++          std::printf("\n");
++        }
++      }
++      std::printf("\n  VERDICT: first N with any differing logit = %d\n",
++                  first_bad < 0 ? -1 : first_bad);
++      if (!dump_logits_path.empty()) {
++        // Dump the last N=16 batch logits for offline inspection.
++        eng.reset();
++        std::vector<int32_t> pre(ids.begin(), ids.begin() + max_n);
++        eng.prefill(pre);
++        std::vector<float> l;
++        eng.get_logits(l);
++        FILE* f = std::fopen(dump_logits_path.c_str(), "w");
++        if (f) {
++          for (size_t j = 0; j < l.size(); ++j) std::fprintf(f, "%zu %.6f\n", j, l[j]);
++          std::fclose(f);
++          std::printf("  dumped %zu logits to %s\n", l.size(), dump_logits_path.c_str());
++        }
++      }
+     } else if (do_gen > 0) {
+       // Simple generation smoke test: prefill a prompt, then greedily decode do_gen tokens.
+       eng.reset();

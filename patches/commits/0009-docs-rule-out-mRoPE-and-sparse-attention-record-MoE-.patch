@@ -1,0 +1,48 @@
+From d9b814f58e1f3f20a79777edabdc45ecd2def294 Mon Sep 17 00:00:00 2001
+From: YASAKANI RDNA4 Dev <dev@yasakani-rdna4.local>
+Date: Sun, 6 Dec 2026 11:20:27 +0900
+Subject: [PATCH 09/61] docs: rule out mRoPE and sparse attention; record MoE
+ T>32 split as next lead
+
+---
+ WORKLOG.md | 30 ++++++++++++++++++++++++++++++
+ 1 file changed, 30 insertions(+)
+
+diff --git a/WORKLOG.md b/WORKLOG.md
+index 251b22f..fd7a572 100644
+--- a/WORKLOG.md
++++ b/WORKLOG.md
+@@ -326,3 +326,33 @@ HuggingFace `yasakani-dev/Qwen4-35B-A3B-YASAKANI` から**必要なファイル
+   `YSKN_Q4_NO16`, `YSKN_Q4_PF_CAP`, `--inject-seq`
+ - 排他運用: `run_exclusive.ps1`（停止→実行→必ず復帰→health 200 確認、全試行で成功）
+ - 本番 Strata: 復帰済み・HTTP 200
++
++## 13. 追加で除外した経路と次の着眼点
++
++### 除外済み（この時点の追加分)
++- **mRoPE / 位置3D**: 通常の `prefill()` は `d_mrope_pos3 = nullptr` を渡すため未使用。
++  3D 位置は `prefill_multimodal` 専用。→ テキスト長依存の原因ではない。
++- **QSA スパース注意**: `sparse_now = (pos_ + T > 2051)`。16/22 トークンでは発動しない。
++- **T≥16 の6分岐**: `YSKN_Q4_NO16=1` で全無効化しても改善せず（トレース0件で有効性も確認）。
++- **プリフィルのチャンク長**: `YSKN_Q4_PF_CAP=15` でも破綻。
++- **逐次投入**: `--inject-seq` でも破綻（H1 棄却）。
++
++### 新たに判明した構造
++- MoE は `launch_q4_moe_lnord_fused9` 内で **`T > 32` なら `dispatch_lnord_prefill`**、
++  `T <= 32` なら `dispatch_lnord_fused_sh<K_SH>` 系。今回の 16/22 は **fused 経路**。
++- fused 経路は `T == 1`（GEMV 系）とそれ以外（`launch_lnord_w13_direct` /
++  `launch_lnord_w2_direct`、`evict_m8` は T==8 特化）に分かれる。
++  11/13 トークンは正しく動くので MMA タイル経路そのものは正常。
++- 層別 RMS では N=16 のみ L0 が L1 より小さく（0.0112 → 0.0457）非連続。
++  ただし**最終トークンが N 間で異なる**交絡あり（要再測定）。
++
++### 次の着眼点（優先順）
++1. **同一末尾トークンで N を変えた層別 RMS 比較**を作り、L0 の非連続が交絡か真因かを確定。
++   （例: `...<|im_start|>assistant\n` の直前を可変長にして末尾を常に 198 に固定）
++2. L0 の内訳（HC pre → GDN/QSA → HC pre → MoE → HC combine）を切り分けるため、
++   `launch_q4_embed_broadcast` と layer0 の各カーネル呼び出しに個別 RMS 計測を入れる。
++3. `launch_lnord_w13_direct` / `launch_lnord_w2_direct` の **T 依存 LDS／タイル境界**を精査
++   （T=16 で `dim3(n_slots_tot)` のブロック数が 16*N_SLOTS になる点に注目）。
++4. `launch_q4_gdn_state` の T 依存ループ（チャンク境界）を精査。
++5. 上記で特定後、修正 → 再現ケース → 長文 → 日英コード → DFlash2 → 長文脈 → 正式ベンチ →
++   **Strata 構成との品質・速度比較** → OpenAI 互換 API 導入完了。
