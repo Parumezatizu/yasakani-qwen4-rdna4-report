@@ -87,7 +87,7 @@ index f870ec2..36c16e1 100644
  endif()
 diff --git a/WORKLOG.md b/WORKLOG.md
 new file mode 100644
-index 0000000..9eeba69
+index 0000000..d9aa742d6625d535faeff498dff78cda13d1006e
 --- /dev/null
 +++ b/WORKLOG.md
 @@ -0,0 +1,1861 @@
@@ -129,14 +129,14 @@ index 0000000..9eeba69
 +  - `amdhip64` リンク、`--hip-link`、rpath 設定。
 +
 +### 4. Windows でのビルド成功
-+- `C:\AI\yasakani-rdna4\build-gfx1200\bin\yskn_qwen4.dll`（6.6MB）を生成。
++- `<WORKDIR>\build-gfx1200\bin\yskn_qwen4.dll`（6.6MB）を生成。
 +- 依存: `amdhip64_7.dll`、`KERNEL32.dll`、`MSVCP140.dll`、`VCRUNTIME140.dll`。
 +- GPU 確認: `hipInfo` で AMD Radeon RX 9060 XT（15.92GB VRAM、gfx1200、wave32）を認識。
 +
 +## 完了した作業（続き）
 +
 +### 5. 実機ロード＆ベンチマーク成功（gfx1200 / RX 9060 XT 16GB）
-+- **モデルダウンロード完了**: `qwen4-35b-a3b-quality-16gb-v2.yskn`（14.59GB）、`qwen4.ple4`（9.83GB）、`q4_dflash2_q8.yskn`（0.39GB）を `C:\AI\yasakani-rdna4\models\` に配置。
++- **モデルダウンロード完了**: `qwen4-35b-a3b-quality-16gb-v2.yskn`（14.59GB）、`qwen4.ple4`（9.83GB）、`q4_dflash2_q8.yskn`（0.39GB）を `<WORKDIR>\models\` に配置。
 +- **`--no-graph` でロード成功**: VRAM 15.07–15.09 GiB、Host PLE 9.83 GiB、KV=RotG4-256、MoE=LNORD、HC=Q8、Head=Q8。ロード時間 109–174秒。
 +- **CUDA Graph は AMD で失敗**（unspecified launch failure）ため `--no-graph` が必須。
 +- **`lno_mma_s8` の AMD 版を実装**（`q4_moe_lnord.cu`）: NVIDIA の `mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32` を
@@ -260,7 +260,7 @@ index 0000000..9eeba69
 +### 10.4 トークナイザー取得とチャットテンプレートの重要性
 +HuggingFace `yasakani-dev/Qwen4-35B-A3B-YASAKANI` から**必要なファイルのみ**取得（重みは取得せず）:
 +`tiktoken.model`(4.8MB), `tokenization_qwen4.py`, `encoding_qwen4.py`, `tokenizer_config.json`,
-+`config.json`, `generation_config.json` → `/home/parumezatizu/else/yasakani-rdna4/tokenizer_files/`
++`config.json`, `generation_config.json` → `<WORKDIR>/tokenizer_files/`
 +- ベース 248044 + 特殊 33 = 語彙 248077。`tiktoken.Encoding(mergeable_ranks=..., special_tokens=...)` で構築。
 +- `<|im_start|>`=248045, `<|im_end|>`=248046。**BOS ではない**。
 +- **生テキストを与えると出力が破綻する**。正しいチャットテンプレート
@@ -330,11 +330,11 @@ index 0000000..9eeba69
 +- `YSKN_Q4_DBG_DISPATCH=1` … 各 T で実際にどの分岐が走ったかを1回だけ出力（`[disp] site=.. T=..`）。
 +- `YSKN_Q4_NO16=1` … **全 T≥16 専用分岐を一括無効化**するマスタースイッチ。
 +- `YSKN_Q4_PF_CAP=<n>` … プリフィルのチャンク上限を強制（例: 15 で全チャンクを T≤15 に収める）。
-+- 排他運用ラッパー `C:\AI\yasakani-rdna4\run_exclusive.ps1`
++- 排他運用ラッパー `<WORKDIR>\run_exclusive.ps1`
 +  （Strata 停止 → タイムアウト付き実行 → **finally で必ず Strata 復帰** → `/health` 200 確認）。
 +  実行例:
 +  ```
-+  powershell -ExecutionPolicy Bypass -File C:\AI\yasakani-rdna4\run_exclusive.ps1 `
++  powershell -ExecutionPolicy Bypass -File <WORKDIR>\run_exclusive.ps1 `
 +    -Tag t1 -EnvName YSKN_Q4_NO16 -EnvVal 1 -EnvName2 YSKN_Q4_LAYER_RMS -EnvVal2 1 `
 +    -CliArgs "--model ..\..\models\qwen4-35b-a3b-quality-16gb-v2.yskn --ple ..\..\models\qwen4.ple4 ``
 +               --max-ctx 512 --kv-rotg4 --no-graph --prompt-file ..\..\prompt_code22.json ``
@@ -603,7 +603,7 @@ index 0000000..9eeba69
 +
 +### 再現コマンド
 +```
-+powershell -ExecutionPolicy Bypass -File C:\AI\yasakani-rdna4\run_exclusive.ps1 -Tag n -CliArgs `
++powershell -ExecutionPolicy Bypass -File <WORKDIR>\run_exclusive.ps1 -Tag n -CliArgs `
 +  "--model ..\..\models\qwen4-35b-a3b-quality-16gb-v2.yskn --ple ..\..\models\qwen4.ple4 `
 +   --max-ctx 512 --kv-rotg4 --no-graph --prompt-file ..\..\prompt_pad13.json --gen 20"
 +```
@@ -909,12 +909,12 @@ index 0000000..9eeba69
 +  `qwen4_native.py` / `qwen4_runner.py` / `qwen4_tokenizer.py` / `qwen4_gpu_plan.py`、
 +  `_add_qwen4_args()` で専用オプションを追加）。
 +- ただし CLI は **モデル「フォルダ」**（`yasakani.json` に `architecture: qwen4_moe` を持つ）を要求する。
-+  現状 `C:\AI\yasakani-rdna4\models\` はフラットなファイル配置（.yskn / .ple4 / dflash2）で
++  現状 `<WORKDIR>\models\` はフラットなファイル配置（.yskn / .ple4 / dflash2）で
 +  `yasakani.json` が無い。→ **モデルフォルダを作る必要がある**。
 +  関連関数: `_qwen4_folder_meta()`, `_qwen4_resolve_files()`, `is_qwen4_folder()`。
 +
 +### 次ラウンドの手順（API 導入）
-+1. `C:\AI\yasakani-rdna4\models\qwen4-35b-a3b-quality-16gb-v2\` を作り、
++1. `<WORKDIR>\models\qwen4-35b-a3b-quality-16gb-v2\` を作り、
 +   既存の .yskn / .ple4 / dflash2 を参照する `yasakani.json` を書く
 +   （`_qwen4_folder_meta` / `_qwen4_resolve_files` の期待キーを読んで合わせる）。
 +2. Strata 停止 → `python -m yasakani serve --model <folder> --max-ctx 8192 --parallel 1`
@@ -925,7 +925,7 @@ index 0000000..9eeba69
 +## 22. 【達成】OpenAI 互換 API が動作 / DFlash2 が性能を破壊
 +
 +### 導入成功
-+- モデルフォルダ作成: `C:\AI\yasakani-rdna4\models\qwen4-35b-a3b-quality-16gb-v2\yasakani.json`
++- モデルフォルダ作成: `<WORKDIR>\models\qwen4-35b-a3b-quality-16gb-v2\yasakani.json`
 +  （architecture qwen4_moe、files で ../*.yskn, ../qwen4.ple4, ../q4_dflash2_q8.yskn, ../tiktoken.model を参照）
 +- 依存導入: `pip install tiktoken tokenizers jinja2`、`YASAKANI_QWEN4_DLL` を build-gfx1200\bin に設定
 +- `python -m yasakani info --model-dir ...` → tokenizer ok、plan P3 / ctx=32K / VRAM 15.72 GiB 見積
@@ -1831,7 +1831,7 @@ index 0000000..9eeba69
 +2. **Qwen4-35B-A3B には llama.cpp / GGUF の公式導線がある**（unsloth の `UD-Q4_K_XL`）。
 +   llama.cpp は MTP 併用で RTX 4090 上 178 tok/s との報告。Ollama / vLLM FP8 も存在。
 +   → **LNORD を経由しない実行経路**であり、今回の律速（LNORD の LUT デコード）を根本的に回避できる。
-+3. ただし当機には既に `C:\AI\qwen4\bin\vulkan-x64\llama-server.exe` があり、
++3. ただし当機には既に `<QWEN4_DIR>\bin\vulkan-x64\llama-server.exe` があり、
 +   過去測定では Vulkan の decode は 18.6〜22.5 tok/s（8K〜64K）と Strata の 64 より遅い。
 +   → GPU が違うため 4090 の数値は当てにならない。
 +4. GitHub の `gfx1200` トピックに RDNA4/Vulkan・MoE residency・量子化を扱う Rust プロジェクトがある。
@@ -1845,14 +1845,14 @@ index 0000000..9eeba69
 +## 48. 他モデル・他手法の棚卸し（カーネル再設計は中断）
 +
 +### 当機に既にあったもの
-+- **llama.cpp の ROCm ビルド**: `C:\AI\qwen4\bin\rocm-10.0-x64\llama-server.exe`（HIP バックエンド）
++- **llama.cpp の ROCm ビルド**: `<QWEN4_DIR>\bin\rocm-10.0-x64\llama-server.exe`（HIP バックエンド）
 +  - 他に Vulkan ビルドもあり（`vulkan-x64`）
 +- **GGUF モデル群**:
 +  | サイズ | ファイル |
 +  |---|---|
 +  | 10.73 GB | `Qwen4-35B-A3B-engram-IQ4_NL.gguf`（engram テーブル。単体では読めず: split idx 1） |
 +  | 10.73 GB | `Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf`（分割の2/2） |
-+  | 15.58 GB | `qwen4-35b-a3b-iq3xxs-trunk40.gguf`（**単一ファイル**、`C:\AI\qwen4\strata\`） |
++  | 15.58 GB | `qwen4-35b-a3b-iq3xxs-trunk40.gguf`（**単一ファイル**、`<QWEN4_DIR>\strata\`） |
 +  | 18.55 GB | `qwen4-35b-a3b-trunk40.gguf`（単一、同上） |
 +  | 19.11 GB | `UD-IQ4_XS-00001-of-00002` |
 +  | 22.47 GB | `qwen4-35b-a3b-q4kxl-trunk40.gguf`（単一、同上） |
@@ -1861,7 +1861,7 @@ index 0000000..9eeba69
 +- ollama は未導入。
 +
 +### 重要な発見
-+- `trunk40` GGUF が **`C:\AI\qwen4\strata\`** に置かれている。つまり **Strata 自身が GGUF 系の
++- `trunk40` GGUF が **`<QWEN4_DIR>\strata\`** に置かれている。つまり **Strata 自身が GGUF 系の
 +  モデル（iq3xxs / q4kxl / trunk40）を読み込んでいる可能性が高い**。
 +  Strata の高速性の源泉がここにあるなら、同じ GGUF を llama.cpp ROCm で動かせば
 +  YASAKANI(LNORD) を経由せずに同等以上の性能が期待できる。
@@ -1869,15 +1869,15 @@ index 0000000..9eeba69
 +
 +### 試行と結果
 +- `engram-IQ4_NL.gguf` 単体 → 「illegal split file idx: 1、最初の分割で読め」で失敗（テーブル側）。
-+- `iq3xxs-trunk40.gguf` → **パス違い**（`C:\AI\qwen4\models\` ではなく `C:\AI\qwen4\strata\`）で失敗。
++- `iq3xxs-trunk40.gguf` → **パス違い**（`<QWEN4_DIR>\models\` ではなく `<QWEN4_DIR>\strata\`）で失敗。
 +- いずれも Strata は復帰済み・health OK。
 +
 +### 次ラウンド
-+正しいパス `C:\AI\qwen4\strata\qwen4-35b-a3b-iq3xxs-trunk40.gguf` で llama-server (ROCm) を起動し、
++正しいパス `<QWEN4_DIR>\strata\qwen4-35b-a3b-iq3xxs-trunk40.gguf` で llama-server (ROCm) を起動し、
 +同一の DSH 風リクエストで prefill/decode/wall を測定して Strata・YASAKANI と3者比較する。
 +
 +### 48.1 llama.cpp ROCm での trunk40 読み込み結果
-+正しいパス `C:\AI\qwen4\strata\qwen4-35b-a3b-iq3xxs-trunk40.gguf` で起動:
++正しいパス `<QWEN4_DIR>\strata\qwen4-35b-a3b-iq3xxs-trunk40.gguf` で起動:
 +```
 +E llama_model_load: error loading model: check_tensor_dims: tensor 'per_layer_token_embd.weight' not found
 +```
@@ -1898,7 +1898,7 @@ index 0000000..9eeba69
 +1. llama.cpp が Qwen4 の engram/PLE をどう読む仕様かを確認
 +   （`--model-draft` 的な別ファイル指定、または分割命名の正規化）。
 +2. それが難しければ trunk40 を使わず、`UD-Q4_K_XL` 等の完全な分割セット（00001+00002 が揃っている）で試す。
-+   → `C:\AI\qwen4\lmstudio-pack\Qwen4-35B-A3B-GGUF\` に 00001/00002 が揃っている。
++   → `<QWEN4_DIR>\lmstudio-pack\Qwen4-35B-A3B-GGUF\` に 00001/00002 が揃っている。
 +3. 起動できたら DSH 風条件で3者比較。
 +
 +### 48.2 llama.cpp 側のファイル構成が判明（GGUF は「本体」と「PLE」が別ファイル）
