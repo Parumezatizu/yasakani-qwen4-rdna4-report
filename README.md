@@ -162,7 +162,7 @@ Strata は自作 C++ エンジンで、**MoE のエキスパート単位の小�
 # 1. ビルド（ROCm 7.14 SDK が必要）
 cmake -S . -B build-gfx1200 -G Ninja `
   -DYSKN_WITH_QWEN4=ON -DYSKN_HIP=ON -DYSKN_HIP_ARCHITECTURES=gfx1200 `
-  -DROCM_ROOT=C:/AI/rocm-sdk-devel-7.14/_rocm_sdk_core `
+  -DROCM_ROOT=C:/path/to/rocm-sdk-devel-7.14/_rocm_sdk_core `
   -DCMAKE_BUILD_TYPE=Release -DYSKN_QWEN4_CLI=ON
 cmake --build build-gfx1200 --target yskn_qwen4 qwen4_cli -j 4
 
@@ -170,9 +170,22 @@ cmake --build build-gfx1200 --target yskn_qwen4 qwen4_cli -j 4
 qwen4_cli.exe --model <model.yskn> --ple <model.ple4> --max-ctx 4096 `
   --kv-rotg4 --no-graph --prompt-file <prompt_ids.json> --gen 128
 
-# 3. 計測（scripts/b3e.ps1 は 3 回反復で中央値を取る。Strata の停止と復帰も自動）
+# 3. 計測（scripts/b3e.ps1 は 3 回反復で計測する。Strata の停止と復帰も自動）
+$env:YASAKANI_RDNA4_DIR = 'C:\path\to\yasakani-rdna4'
+$env:STRATA_MANAGE_PS1 = 'C:\path\to\strata-q4-opt\manage.ps1'
+# 任意: $env:STRATA_HEALTH_URL = 'http://<YOUR_HOST>:18095/health'
+# 任意: $env:STRATA_API_KEY_PATH = 'C:\path\to\api-key.txt'
 powershell -ExecutionPolicy Bypass -File scripts/b3e.ps1 -Tag base
 ```
+
+スクリプトはローカルパスを引数または環境変数から受け取る（`scripts/common.ps1` に共通定義）:
+
+| 環境変数 | 対応する引数 | 用途 |
+|---|---|---|
+| `YASAKANI_RDNA4_DIR` | `-WorkDir` | YASAKANI 作業ツリー（`build-gfx1200` / `models` / `python` / `logs` を含む） |
+| `STRATA_MANAGE_PS1` | `-ManagePath` | Strata の `manage.ps1`（`stop` / `start`） |
+| `STRATA_HEALTH_URL` | `-HealthUrl` | Strata の `/health` URL（既定 `http://<YOUR_HOST>:18095/health`） |
+| `STRATA_API_KEY_PATH` | `-ApiKeyPath` | 任意の Bearer トークンファイル |
 
 OpenAI 互換 API は `python -m yasakani serve --model-dir <folder> --no-draft` で起動する
 （`yasakani.json` に `architecture: qwen4_moe` とファイル参照を書いたモデルフォルダが必要）。
@@ -192,16 +205,20 @@ OpenAI 互換 API は `python -m yasakani serve --model-dir <folder> --no-draft`
 ## 9. 構成
 
 ```
-patches/   0001-qwen4-gfx1200-full.patch   … 上流 491a61c からの全差分
-           commits/                        … コミット単位（61 件）
-docs/      WORKLOG.md                      … 全 48 節の作業ログ（生の記録）
-tests/     test_moe_dp4a.cu                … MMA vs dp4a の CPU 参照比較テスト
-scripts/   b3e.ps1 / dsh_bench.ps1 / run_exclusive.ps1 ほか … 計測ハーネス
+patches/   0001-qwen4-gfx1200-full.patch   … 上流 491a61c からの全差分（正本）
+           README.md                       … 適用方法・サニタイズ方針・元コミット 61 件の要約
+docs/      WORKLOG.md                      … 全 48 節の作業ログ（冒頭にサマリーと目次、以下アーカイブ）
+           MEASUREMENTS.md                 … 測定値の生データ
+tests/     sw_mma.h.reference              … ソフトウェア MMA (sw_mma.h) の参照実装
+scripts/   common.ps1（Strata 制御・health 待機の共通化）
+           b3e.ps1 / bench3.ps1 / dsh_bench.ps1 / run_exclusive.ps1 / strata_bench.ps1 … 計測ハーネス
 ```
 
-`scripts/` 内のホスト名・IP は `<YOUR_HOST>`、API キーのパスは `C:\path\to\api-key.txt` に置換済み。
-> 注: `patches/` 内の差分には作者のローカルパス（`/home/<user>/...`）がそのまま含まれる。
-> 適用には影響しないが、そのまま公開される点は了承されたい。
+`scripts/` 内のホスト名・IP は `<YOUR_HOST>` に置換し、作者のローカルパスは削除して
+引数／環境変数から指定する方式にした。API キーは `-ApiKeyPath` または
+`STRATA_API_KEY_PATH` で指定する（`C:\path\to\api-key.txt` などのハードコードは残していない）。
+`patches/` 内の差分に含まれる作者のローカルパスも `<WORKDIR>` / `<QWEN4_DIR>` 等の
+プレースホルダに置換済み。コード差分の適用性は変えていない（詳細は `patches/README.md`）。
 
 
 ---

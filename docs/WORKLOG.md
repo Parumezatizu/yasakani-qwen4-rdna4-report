@@ -1,9 +1,102 @@
 # YASAKANI RDNA4 / gfx1200 移植 作業ログ
 
+> **位置づけ（アーカイブ）**: 本ドキュメントは、移植・最適化作業中の試行錯誤を
+> 時系列のまま残した作業ログのアーカイブである。結論と数値の要約は
+> [README.md](../README.md) と [MEASUREMENTS.md](MEASUREMENTS.md) を参照。
+> 各節は当時の判断・仮説を含み、後の節で訂正された内容もある（節番号順に読むこと）。
+> ホスト固有のパスは `<WORKDIR>` / `<QWEN4_DIR>` に置換済み。
+
+## サマリー
+
+| 項目 | 内容 |
+|---|---|
+| 目的 | YASAKANI Qwen4-35B-A3B を AMD RDNA4 (gfx1200 / RX 9060 XT 16GB) で動作させ、Strata を速度で上回る |
+| 結果 | 移植・品質修正・API 動作は成功。速度目標は未達（decode / DSH 実用 wall で Strata に敗北、長文脈 prefill のみ 2.8 倍で勝利） |
+| 主な到達点 | HIP 移植 → 空スタブ MMA 修正 (prefill 195→356 tok/s) → T≥16/T≥64 品質バグ修正 → OpenAI 互換 API 動作 → 測定手法再構築 → DSH 実用比較で敗因 (LNORD LUT デコード律速) を確定 |
+| 最終比較 | Strata 7,600 ms (decode 67.8 tok/s) vs YASAKANI 14,611 ms (decode 37.1 tok/s) vs llama.cpp ROCm 42,041 ms (decode 12.2 tok/s) |
+
+### フェーズ早見表
+
+| 節 | フェーズ | 要点 |
+|---|---|---|
+| 1〜9 | ブリングアップ | HIP compat shim、CMake、実機ロード、ネイティブ WMMA 調査 |
+| 10〜21 | 品質バグの切り分け | T≥16 / T≥64 の破綻原因を特定し、INT8 TC GEMM・GDN chunk64 を回避 |
+| 22〜31 | API と最適化探索 | OpenAI 互換 API、DFlash2 無効化、カーネル内訳、空スタブ MMA 修正 |
+| 32〜44 | dp4a 検証と測定再構築 | dp4a の効果検証、LNORD warps/block 改善、PDL/占有度の A/B、測定ハーネス再構築 |
+| 45〜48 | 最終比較・代替手段 | DSH 実用条件の 3 者比較、llama.cpp/GGUF 経路の検証と打ち切り |
+
+## 目次
+
+### 初期ブリングアップ (1〜9)
+
+- [1. HIP compat shim の拡張（CUDA→HIP 変換）](#sec-1)
+- [2. Qwen4 エンジンの PTX → AMD 変換](#sec-2)
+- [3. CMake ビルドシステム](#sec-3)
+- [4. Windows でのビルド成功](#sec-4)
+- [5. 実機ロード＆ベンチマーク成功（gfx1200 / RX 9060 XT 16GB）](#sec-5)
+- [6. MMA スタブの全数調査と software emulation 実装（2026-12-06）](#sec-6)
+- [7. 検証・復旧スクリプト作成（2026-12-06）](#sec-7)
+- [8. RDNA4 ネイティブ MMA 調査（2026-12-06）](#sec-8)
+- [9. CLI 拡張（2026-12-06）](#sec-9)
+
+### 品質バグの切り分けと回避 (10〜21)
+
+- [10. ネイティブ WMMA 検証と T≥14 プリフィル破綻の切り分け（2026-12-06 後半）](#sec-10)
+- [11. 一括プリフィル破綻の切り分け（続き・2026-12-06 夜）](#sec-11)
+- [12. H1 の検証結果（逐次投入）— 棄却](#sec-12)
+- [13. 追加で除外した経路と次の着眼点](#sec-13)
+- [14. カーネル側 T=16 閾値の発見と、それでも説明できないこと](#sec-14)
+- [15. 重要な手がかり: N=16 の logits が KV 形式に依存しない](#sec-15)
+- [16. 固定バッファ仮説の棄却と、残る事実](#sec-16)
+- [17. 最終 HC pre の Q8 降格は不可 / 注意寄与が消えている可能性](#sec-17)
+- [18. 【重要】ネイティブ WMMA が必須だったこと / 過去のゲート検証は無効](#sec-18)
+- [19. 【修正完了】T≥16 の INT8 TC GEMM を既定で回避 → 文脈が正しく伝わるように](#sec-19)
+- [20. 【修正完了】T≥64 の GDN chunk64 経路 → 長いプロンプトが動作し、速度も取得](#sec-20)
+- [21. 品質検証の結果と、API 導入の見通し・制約](#sec-21)
+
+### API・最適化探索 (22〜31)
+
+- [22. 【達成】OpenAI 互換 API が動作 / DFlash2 が性能を破壊](#sec-22)
+- [23. 【正式比較】YASAKANI vs Strata（同一プロンプト・同一条件・逐次実行）](#sec-23)
+- [24. 【最適化】空スタブ MMA を発見・修正し、prefill を 195→356 tok/s へ](#sec-24)
+- [25. Strata 完封に向けたプリフィル内訳の実測（N=1006）](#sec-25)
+- [26. 同条件での Strata 実測（目標値の確定）と設定最適化の打ち止め](#sec-26)
+- [27. 12GB speed-light モデルの評価 → 16GB 版より全項目で優位（既定を切替）](#sec-27)
+- [28. 【方針訂正】モデルは 16GB v2 を採用（12GB は不採用）](#sec-28)
+- [29. decode のカーネル別内訳（16GB v2）](#sec-29)
+- [30. 設定最適化の網羅と、decode カーネル再設計の着眼点](#sec-30)
+- [31. decode 最適化の核心を特定：MoE M=1 だけが MMA 経路](#sec-31)
+
+### MMA 修正・測定再構築 (32〜44)
+
+- [32. dp4a MoE M=1 版の実装（途中）と、判明した制約](#sec-32)
+- [33. dp4a MoE M=1 版：速度 +20% を確認、ただし数値が不一致（要修正）](#sec-33)
+- [34. dp4a の式は数学的に正しい（単体テストで確定）](#sec-34)
+- [35. dp4a 化は効果なし（否定的結果）— ボトルネックは MMA ではなく LNORD の LUT デコード](#sec-35)
+- [36. 同一条件（1371トークン文脈）での厳密比較 — ギャップは以前の推定より大きい](#sec-36)
+- [37. 【改善】LNORD カーネルの warps/block を 4→8 に増やして decode が大幅改善](#sec-37)
+- [38. 測定系を再構築し、両者の実力を測り直した](#sec-38)
+- [39. 多様な長文での prefill 測定（再測定）— Strata 側が 12 倍変動することが判明](#sec-39)
+- [40. 【判定】prefill は YASAKANI が Strata を 2.8 倍上回る（確定）](#sec-40)
+- [41. PDL マスクの効果はフェーズで逆（prefill は効く、decode は害）](#sec-41)
+- [42. フェーズ別 PDL マスクを実装 → decode が悪化したため無効化](#sec-42)
+- [43. HC カーネルの占有度を上げた結果と、decode の累積的な後退](#sec-43)
+- [44. launch_bounds の A/B（decode）— 差はノイズ範囲](#sec-44)
+
+### 最終比較と代替手段 (45〜48)
+
+- [45. 【DSH実用条件】API経由・実チャット形式での比較](#sec-45)
+- [46. DFlash2 は現ビルドでも完全に有害（確定）](#sec-46)
+- [47. フォーク・派生モデルの調査](#sec-47)
+- [48. 他モデル・他手法の棚卸し（カーネル再設計は中断）](#sec-48)
+
+---
+
 更新: 2026-12-05（セッション継続分）
 
 ## 完了した作業
 
+<a id="sec-1"></a>
 ### 1. HIP compat shim の拡張（CUDA→HIP 変換）
 - **`src/hip/compat/cuda_fp4.h`**（新規）: CUDA `<cuda_fp4.h>` の E2M1/E4M3 変換をソフトウェア実装で提供。
   ROCm 7.14 の `<hip/hip_fp4.h>` は MSVC host stdlib と競合（constexpr 配列初期化 / signbit テンプレート）するため、
@@ -16,6 +109,7 @@
   - `cudaSharedmemCarveout*` を HIP の `hipFuncCache*` にマップ。
 - **`src/hip/compat/cuda_fp16.h`** / **`cuda_bf16.h`**: `HIP_DISABLE_WARP_SYNC_BUILTINS` を先頭に移動。
 
+<a id="sec-2"></a>
 ### 2. Qwen4 エンジンの PTX → AMD 変換
 ガードなしの PTX（load/store/atomic/fence）に `#if defined(__HIP_PLATFORM_AMD__)` 分岐を追加:
 - **`src/qwen4/q4_quant_dev.cuh`**: `q4_ldro_f4/s8`、`q4_ldca_*`、`q4_ldcg_*`、`q4_ld_evict_*`、`q4_ldcs_u2`、`q4_stcs_f32`、`q4_ldl2pf_f32`、`q4_gpu_barrier`、`q4_launch_pdl`。
@@ -29,21 +123,24 @@
 ガード付きの PTX（mma.sync、griddepcontrol、createpolicy、ldmatrix、cp.async）は AMD で空スタブになる
 （結果は正しいが TC/PDL 最適無効）。これは許容（v2 は LNORD MoE のため NVFP4/TC 経路を実行時に使わない）。
 
+<a id="sec-3"></a>
 ### 3. CMake ビルドシステム
 - **`CMakeLists.txt`**: `YSKN_WITH_QWEN4=ON` + `YSKN_HIP=ON` の経路を追加。
   - `.cu` / `engine_qwen4.cpp` / `qwen4_capi.cpp` / `qwen4_cli.cpp` を `-x hip` でコンパイル。
   - `--rocm-device-lib-path=${ROCM_ROOT}/lib/llvm/amdgcn/bitcode` を明示（Windows SDK レイアウトで `--rocm-path` だけでは不十分）。
   - `amdhip64` リンク、`--hip-link`、rpath 設定。
 
+<a id="sec-4"></a>
 ### 4. Windows でのビルド成功
-- `C:\AI\yasakani-rdna4\build-gfx1200\bin\yskn_qwen4.dll`（6.6MB）を生成。
+- `<WORKDIR>\build-gfx1200\bin\yskn_qwen4.dll`（6.6MB）を生成。
 - 依存: `amdhip64_7.dll`、`KERNEL32.dll`、`MSVCP140.dll`、`VCRUNTIME140.dll`。
 - GPU 確認: `hipInfo` で AMD Radeon RX 9060 XT（15.92GB VRAM、gfx1200、wave32）を認識。
 
 ## 完了した作業（続き）
 
+<a id="sec-5"></a>
 ### 5. 実機ロード＆ベンチマーク成功（gfx1200 / RX 9060 XT 16GB）
-- **モデルダウンロード完了**: `qwen4-35b-a3b-quality-16gb-v2.yskn`（14.59GB）、`qwen4.ple4`（9.83GB）、`q4_dflash2_q8.yskn`（0.39GB）を `C:\AI\yasakani-rdna4\models\` に配置。
+- **モデルダウンロード完了**: `qwen4-35b-a3b-quality-16gb-v2.yskn`（14.59GB）、`qwen4.ple4`（9.83GB）、`q4_dflash2_q8.yskn`（0.39GB）を `<WORKDIR>\models\` に配置。
 - **`--no-graph` でロード成功**: VRAM 15.07–15.09 GiB、Host PLE 9.83 GiB、KV=RotG4-256、MoE=LNORD、HC=Q8、Head=Q8。ロード時間 109–174秒。
 - **CUDA Graph は AMD で失敗**（unspecified launch failure）ため `--no-graph` が必須。
 - **`lno_mma_s8` の AMD 版を実装**（`q4_moe_lnord.cu`）: NVIDIA の `mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32` を
@@ -58,6 +155,7 @@
 
 ## 完了した作業（続き）
 
+<a id="sec-6"></a>
 ### 6. MMA スタブの全数調査と software emulation 実装（2026-12-06）
 - **空スタブの全数調査完了**: v2 16GB ランタイムパスで使われる MMA スタブを特定。
   - `q4_moe_lnord.cu:lno_mma_s8` (m16n8k32 s8) — MoE fused9 で使用。**既実装（インライン emulation）**。
@@ -78,6 +176,7 @@
   クラッシュなし。ただし出力の正しさは CPU 参照との比較で未検証。
 - **コミット**: c81812c `feat(hip): add sw_mma.h software MMA + wire into dense/lnord/qsa/dflash2`
 
+<a id="sec-7"></a>
 ### 7. 検証・復旧スクリプト作成（2026-12-06）
 - **`bench_restore.ps1`**: 本番 Strata の停止→リソース解放確認→ベンチマーク→開発プロセス終了→Strata 復旧→API ヘルスチェック
   を自動化。ベンチマーク失敗・タイムアウト時も必ず復旧処理を実行。DSH セッション・認証情報は維持。
@@ -86,6 +185,7 @@
   - ベンチマークタイムアウト（デフォルト 600s）と強制終了。
   - 状態ファイル `bench_state.json` への保存。
 
+<a id="sec-8"></a>
 ### 8. RDNA4 ネイティブ MMA 調査（2026-12-06）
 - **`__builtin_amdgcn_sdot4`**: gfx1200 で "needs target feature dot1-insts" エラー。
   `-mcpu=gfx1200x4` ではコンパイル成功するが、逆アセンブルに v_dot 指令が含まれず、実効なし。
@@ -94,6 +194,7 @@
 - **結論**: RDNA4 ネイティブ MMA 命令への置換は現状では実装不可能。software emulation が唯一の選択肢。
   最適化方向: shared memory 集約、演算回数削減、または Strata のような別アーキテクチャへの移植。
 
+<a id="sec-9"></a>
 ### 9. CLI 拡張（2026-12-06）
 - **`--dump-logits` オプション追加**: 生成後、logits の最初の 64 要素をテキストファイルにダンプ。
   将来の parity check（AMD vs NVIDIA 比較）に使用可能。
@@ -123,6 +224,7 @@
 - RDNA4 native MMA の実用的可用性（dot1-insts / WMMA とも限定的）。
 ---
 
+<a id="sec-10"></a>
 ## 10. ネイティブ WMMA 検証と T≥14 プリフィル破綻の切り分け（2026-12-06 後半）
 
 ### 10.1 前提の訂正：RDNA4 ネイティブ WMMA は実装可能だった
@@ -226,6 +328,7 @@ HuggingFace `yasakani-dev/Qwen4-35B-A3B-YASAKANI` から**必要なファイル�
 
 ---
 
+<a id="sec-11"></a>
 ## 11. 一括プリフィル破綻の切り分け（続き・2026-12-06 夜）
 
 ### 11.1 追加した計測機能（再現コマンド付き）
@@ -237,11 +340,11 @@ HuggingFace `yasakani-dev/Qwen4-35B-A3B-YASAKANI` から**必要なファイル�
 - `YSKN_Q4_DBG_DISPATCH=1` … 各 T で実際にどの分岐が走ったかを1回だけ出力（`[disp] site=.. T=..`）。
 - `YSKN_Q4_NO16=1` … **全 T≥16 専用分岐を一括無効化**するマスタースイッチ。
 - `YSKN_Q4_PF_CAP=<n>` … プリフィルのチャンク上限を強制（例: 15 で全チャンクを T≤15 に収める）。
-- 排他運用ラッパー `C:\AI\yasakani-rdna4\run_exclusive.ps1`
+- 排他運用ラッパー `<WORKDIR>\run_exclusive.ps1`
   （Strata 停止 → タイムアウト付き実行 → **finally で必ず Strata 復帰** → `/health` 200 確認）。
   実行例:
   ```
-  powershell -ExecutionPolicy Bypass -File C:\AI\yasakani-rdna4\run_exclusive.ps1 `
+  powershell -ExecutionPolicy Bypass -File <WORKDIR>\run_exclusive.ps1 `
     -Tag t1 -EnvName YSKN_Q4_NO16 -EnvVal 1 -EnvName2 YSKN_Q4_LAYER_RMS -EnvVal2 1 `
     -CliArgs "--model ..\..\models\qwen4-35b-a3b-quality-16gb-v2.yskn --ple ..\..\models\qwen4.ple4 ``
                --max-ctx 512 --kv-rotg4 --no-graph --prompt-file ..\..\prompt_code22.json ``
@@ -292,6 +395,7 @@ HuggingFace `yasakani-dev/Qwen4-35B-A3B-YASAKANI` から**必要なファイル�
 - エンジン実機テストは必ず `run_exclusive.ps1` 経由（Strata と GPU を奪い合うと
   `unspecified launch failure` になる）。全試行で復帰とヘルス確認を実施済み。
 
+<a id="sec-12"></a>
 ## 12. H1 の検証結果（逐次投入）— 棄却
 
 `qwen4_cli --inject-seq`（`prefill(1個)` の後 `decode_one` で1トークンずつ投入）を追加し、
@@ -327,6 +431,7 @@ HuggingFace `yasakani-dev/Qwen4-35B-A3B-YASAKANI` から**必要なファイル�
 - 排他運用: `run_exclusive.ps1`（停止→実行→必ず復帰→health 200 確認、全試行で成功）
 - 本番 Strata: 復帰済み・HTTP 200
 
+<a id="sec-13"></a>
 ## 13. 追加で除外した経路と次の着眼点
 
 ### 除外済み（この時点の追加分)
@@ -357,6 +462,7 @@ HuggingFace `yasakani-dev/Qwen4-35B-A3B-YASAKANI` から**必要なファイル�
 5. 上記で特定後、修正 → 再現ケース → 長文 → 日英コード → DFlash2 → 長文脈 → 正式ベンチ →
    **Strata 構成との品質・速度比較** → OpenAI 互換 API 導入完了。
 
+<a id="sec-14"></a>
 ## 14. カーネル側 T=16 閾値の発見と、それでも説明できないこと
 
 ### 新たに発見した T=16 閾値（エンジン外、NO16 の対象外だった）
@@ -395,6 +501,7 @@ HuggingFace `yasakani-dev/Qwen4-35B-A3B-YASAKANI` から**必要なファイル�
    T=16 の小さな行列で CPU 参照と比較（最も確実）。
 3. 特定後、修正 → 再現 → 長文 → 日英コード → DFlash2 → 長文脈 → 正式ベンチ → Strata 比較 → API 導入。
 
+<a id="sec-15"></a>
 ## 15. 重要な手がかり: N=16 の logits が KV 形式に依存しない
 
 `--kv-bf16` で同じ `--logits-bisect` を実行した結果:
@@ -419,6 +526,7 @@ HuggingFace `yasakani-dev/Qwen4-35B-A3B-YASAKANI` から**必要なファイル�
    T≥16 でのみ確保・使用されるスクラッチが最終行バッファと重なっている可能性。
 3. 修正後、再現 → 長文 → 日英コード → DFlash2 → 長文脈 → 正式ベンチ → Strata 比較 → API 導入。
 
+<a id="sec-16"></a>
 ## 16. 固定バッファ仮説の棄却と、残る事実
 
 ### 検証
@@ -452,6 +560,7 @@ N=13 の capital プロンプトも **末尾トークンは 198（"\n"）で N=1
 - 残る唯一の阻害要因: **文脈長 16 以上で最終行の隠れ状態が縮小し生成が破綻**。
   原因候補を HC の Q8 スケールレイアウトに絞り込みつつある。
 
+<a id="sec-17"></a>
 ## 17. 最終 HC pre の Q8 降格は不可 / 注意寄与が消えている可能性
 
 ### 試行
@@ -479,6 +588,7 @@ N=16 で **RotG4 と BF16 の logits が完全一致**し、かつ最大 logit �
 - ネイティブ RDNA4 WMMA・チャットテンプレート・トークナイザーは完了。
 - 残る唯一の阻害要因は「T≥16 で最終行の注意寄与が失われる」こと。H7 の検証が次段。
 
+<a id="sec-18"></a>
 ## 18. 【重要】ネイティブ WMMA が必須だったこと / 過去のゲート検証は無効
 
 ### 決定的な発見
@@ -510,7 +620,7 @@ T≤15 でも品質を静かに劣化させていた**。
 
 ### 再現コマンド
 ```
-powershell -ExecutionPolicy Bypass -File C:\AI\yasakani-rdna4\run_exclusive.ps1 -Tag n -CliArgs `
+powershell -ExecutionPolicy Bypass -File <WORKDIR>\run_exclusive.ps1 -Tag n -CliArgs `
   "--model ..\..\models\qwen4-35b-a3b-quality-16gb-v2.yskn --ple ..\..\models\qwen4.ple4 `
    --max-ctx 512 --kv-rotg4 --no-graph --prompt-file ..\..\prompt_pad13.json --gen 20"
 ```
@@ -630,6 +740,7 @@ The user's message is "a a a The capital of Japan is" —
 2. 可能なら T=16 の小行列で CPU 参照比較の単体テストを作り、数値のズレを直接観測。
 3. 修正 → 再現 → 長文 → 日英コード → DFlash2 → 長文脈 → 正式ベンチ → Strata 比較 → API 導入。
 
+<a id="sec-19"></a>
 ## 19. 【修正完了】T≥16 の INT8 TC GEMM を既定で回避 → 文脈が正しく伝わるように
 
 ### 根本原因（確定）
@@ -722,6 +833,7 @@ T=512 でも T=256 でも同じなので、**T 依存ではなく `--bench` 経�
    チェックを細かく入れる。
 3. 修正後、長文脈（8K/32K/64K）→ DFlash2 → 正式ベンチ → Strata 比較 → API 導入。
 
+<a id="sec-20"></a>
 ## 20. 【修正完了】T≥64 の GDN chunk64 経路 → 長いプロンプトが動作し、速度も取得
 
 ### 閾値の特定
@@ -783,6 +895,7 @@ decode は約 33 tok/s で一定。VRAM は 15.05〜15.07 GiB でほぼ変化な
 5. Strata との正式比較（同一プロンプト・同一条件）
 6. 壊れたカーネルの修正による prefill 性能回復（将来課題）
 
+<a id="sec-21"></a>
 ## 21. 品質検証の結果と、API 導入の見通し・制約
 
 ### 品質検証（修正後）
@@ -816,12 +929,12 @@ YASAKANI は VRAM を **15.07 GiB** 使用する。RX 9060 XT の総 VRAM は 15
   `qwen4_native.py` / `qwen4_runner.py` / `qwen4_tokenizer.py` / `qwen4_gpu_plan.py`、
   `_add_qwen4_args()` で専用オプションを追加）。
 - ただし CLI は **モデル「フォルダ」**（`yasakani.json` に `architecture: qwen4_moe` を持つ）を要求する。
-  現状 `C:\AI\yasakani-rdna4\models\` はフラットなファイル配置（.yskn / .ple4 / dflash2）で
+  現状 `<WORKDIR>\models\` はフラットなファイル配置（.yskn / .ple4 / dflash2）で
   `yasakani.json` が無い。→ **モデルフォルダを作る必要がある**。
   関連関数: `_qwen4_folder_meta()`, `_qwen4_resolve_files()`, `is_qwen4_folder()`。
 
 ### 次ラウンドの手順（API 導入）
-1. `C:\AI\yasakani-rdna4\models\qwen4-35b-a3b-quality-16gb-v2\` を作り、
+1. `<WORKDIR>\models\qwen4-35b-a3b-quality-16gb-v2\` を作り、
    既存の .yskn / .ple4 / dflash2 を参照する `yasakani.json` を書く
    （`_qwen4_folder_meta` / `_qwen4_resolve_files` の期待キーを読んで合わせる）。
 2. Strata 停止 → `python -m yasakani serve --model <folder> --max-ctx 8192 --parallel 1`
@@ -829,10 +942,11 @@ YASAKANI は VRAM を **15.07 GiB** 使用する。RX 9060 XT の総 VRAM は 15
 3. YASAKANI を停止 → Strata 復帰 → `/health` 200 を確認。
 4. 同一プロンプトで品質・速度を逐次比較し、比較表を記録。
 
+<a id="sec-22"></a>
 ## 22. 【達成】OpenAI 互換 API が動作 / DFlash2 が性能を破壊
 
 ### 導入成功
-- モデルフォルダ作成: `C:\AI\yasakani-rdna4\models\qwen4-35b-a3b-quality-16gb-v2\yasakani.json`
+- モデルフォルダ作成: `<WORKDIR>\models\qwen4-35b-a3b-quality-16gb-v2\yasakani.json`
   （architecture qwen4_moe、files で ../*.yskn, ../qwen4.ple4, ../q4_dflash2_q8.yskn, ../tiktoken.model を参照）
 - 依存導入: `pip install tiktoken tokenizers jinja2`、`YASAKANI_QWEN4_DLL` を build-gfx1200\bin に設定
 - `python -m yasakani info --model-dir ...` → tokenizer ok、plan P3 / ctx=32K / VRAM 15.72 GiB 見積
@@ -885,6 +999,7 @@ prefill は文脈長と条件が違うため直接比較不可（長いほど速
 - 長文脈（32K）の確認
 - DFlash2 を修復して再有効化できれば更なる高速化の可能性（現状は無効が最適）
 
+<a id="sec-23"></a>
 ## 23. 【正式比較】YASAKANI vs Strata（同一プロンプト・同一条件・逐次実行）
 
 条件: 同一プロンプト（"Please explain in three sentences what a transformer neural network is and why attention matters." = 38トークン）、`max_tokens=64`、`temperature=0`。GPU は 16GB で同時搭載不可のため**逐次実行**。
@@ -923,6 +1038,7 @@ Strata の既存記録（64K文脈で prefill 1168 / decode 37.1 tok/s）とは�
 - DFlash2 の修復（受理率 0% の原因究明。直れば更に高速化）
 - 32K 文脈の実測
 
+<a id="sec-24"></a>
 ## 24. 【最適化】空スタブ MMA を発見・修正し、prefill を 195→356 tok/s へ
 
 ### 根本原因（T≥16 の真犯人）
@@ -974,6 +1090,7 @@ Let me be accurate and concise. ... 1. A transformer is a neural network archite
 - `launch_q4_gdn_prefill_chunk64` の起動設定不具合の修復。
 - `k_linear_q8_tc_prefill<64>` 系（T≥64）の検証。
 
+<a id="sec-25"></a>
 ## 25. Strata 完封に向けたプリフィル内訳の実測（N=1006）
 
 `YSKN_Q4_PROF_PREFILL=1` でプリフィルの段階別内訳を取得（stderr に出力される）。
@@ -1022,6 +1139,7 @@ Let me be accurate and concise. ... 1. A transformer is a neural network archite
 3. `mma_s8s8_wmma` の D 変換コスト削減（現在 1 MMA あたり約32シャッフル）
 4. `launch_q4_gdn_prefill_chunk64` の起動設定不具合の修復
 
+<a id="sec-26"></a>
 ## 26. 同条件での Strata 実測（目標値の確定）と設定最適化の打ち止め
 
 ### Strata の実力（同一API・同一プロンプト系統・1373トークン）
@@ -1062,6 +1180,7 @@ GEMM する融合カーネル」を Q4_K/Q5_K/Q6_K/Q8_0/IQ4_XS/NVFP4 向けに�
 - 次候補: (a) DFlash2 修復, (b) `k_lnord_dense_tc_prefill` / `k_q4_moe_lnord_prefill_w13` の
   デコード内側ループのベクトル化, (c) 12GB speed-light v2 モデル（デコード対象が約26%減）。
 
+<a id="sec-27"></a>
 ## 27. 12GB speed-light モデルの評価 → 16GB 版より全項目で優位（既定を切替）
 
 HuggingFace から `qwen4-35b-a3b-speed-light-12gb-v2.yskn`（11,641,580,288 B）を取得・転送して評価。
@@ -1092,6 +1211,7 @@ HuggingFace から `qwen4-35b-a3b-speed-light-12gb-v2.yskn`（11,641,580,288 B�
 - prefill 2.4 倍を詰めるには LNORD デコードの再設計が必要（本セッションの範囲外）。
 - decode 1.22 倍は射程内。**DFlash2 の修復**が最短（現在 受理率 0%）。
 
+<a id="sec-28"></a>
 ## 28. 【方針訂正】モデルは 16GB v2 を採用（12GB は不採用）
 
 **ユーザー判断: 12GB speed-light v2 は品質劣化が著しいため不採用。16GB quality v2 を正式採用。**
@@ -1115,6 +1235,7 @@ HuggingFace から `qwen4-35b-a3b-speed-light-12gb-v2.yskn`（11,641,580,288 B�
 2. その結果に基づき decode を最適化（DFlash2 修復を含む）。
 3. prefill は LNORD デコード再設計が必要（2.96倍は設定変更では不可能と判明済み）。
 
+<a id="sec-29"></a>
 ## 29. decode のカーネル別内訳（16GB v2）
 
 `--profile`（profile_decode、16ステップ平均）の結果。wall 25.091 ms → 39.9 tok/s。
@@ -1152,6 +1273,7 @@ HuggingFace から `qwen4-35b-a3b-speed-light-12gb-v2.yskn`（11,641,580,288 B�
 3. LM Head の量子化強化（モデル形式依存）
 4. DFlash2 修復（受理率0%の原因究明。成功すれば decode は大きく伸びる）
 
+<a id="sec-30"></a>
 ## 30. 設定最適化の網羅と、decode カーネル再設計の着眼点
 
 ### 設定レベルの追加試行（すべて 16GB v2・--no-graph 基準）
@@ -1188,6 +1310,7 @@ gdn.qkvz+ab（14%）も同じ構造なので同時に効く。
 
 これはカーネル新規実装を伴うため、1 ラウンドでは終わらない。段階的に進める。
 
+<a id="sec-31"></a>
 ## 31. decode 最適化の核心を特定：MoE M=1 だけが MMA 経路
 
 ### 切り分け結果（決定的）
@@ -1224,6 +1347,7 @@ LNORD のトレリス・デコード部（`NU=K/2`, `T_C=12-K`, `TS=3K-12`, `PM`
   int32 の和は可換なので一致する（オーバーフローしない限り）。
 - 失敗しても既定は MMA のままなので、既存の動作・速度には影響しない。
 
+<a id="sec-32"></a>
 ## 32. dp4a MoE M=1 版の実装（途中）と、判明した制約
 
 ### 実装したもの（`q4_moe_lnord.cu` の `lno_tile_m1_body` 内）
@@ -1259,6 +1383,7 @@ pa_g8 += __dp4a(A[1], xv.x, 0) + __dp4a(A[3], xv.y, 0);   // 行 g+8 の内積�
 現状は**ビルドが通る状態に戻してある**（dp4a コードは `g_q4_moe_dp4a == 0` で未使用）。
 既定の動作・速度は従来と同一（356 tok/s / 37.9 tok/s）。
 
+<a id="sec-33"></a>
 ## 33. dp4a MoE M=1 版：速度 +20% を確認、ただし数値が不一致（要修正）
 
 ### 実装（テンプレート引数方式で完成）
@@ -1296,6 +1421,7 @@ pa_g8 += __dp4a(A[1], xv.x, 0) + __dp4a(A[3], xv.y, 0);   // 行 g+8 の内積�
 - 構造（テンプレート切替）は完成し、既定動作には影響なし。
 - 残るは数値一致のみ。ここを直せば decode で Strata(49.6) に並ぶ/超える見込み。
 
+<a id="sec-34"></a>
 ## 34. dp4a の式は数学的に正しい（単体テストで確定）
 
 ### 単体テスト: `src/hip/test_moe_dp4a.cu`
@@ -1329,6 +1455,7 @@ pa_g8 += __dp4a(A[1], xv.x, 0) + __dp4a(A[3], xv.y, 0);   // 行 g+8 の内積�
 - 式の正しさは単体テストで保証済みなので、残るは組み込みのバグのみ。
 - 単位テストは `src/hip/test_moe_dp4a.cu` として保存（再実行で回帰確認できる）。
 
+<a id="sec-35"></a>
 ## 35. dp4a 化は効果なし（否定的結果）— ボトルネックは MMA ではなく LNORD の LUT デコード
 
 ### 切り分け（同一条件 gen=32, prompt_q, 16GB v2）
@@ -1363,6 +1490,7 @@ pa_g8 += __dp4a(A[1], xv.x, 0) + __dp4a(A[3], xv.y, 0);   // 行 g+8 の内積�
   （反復文だとハイブリッドルックアップで速くなる）。**速度比較は必ず同一プロンプト・
   同一生成数・同一出力で行う必要がある。** 今後は生成トークン列の一致も併記する。
 
+<a id="sec-36"></a>
 ## 36. 同一条件（1371トークン文脈）での厳密比較 — ギャップは以前の推定より大きい
 
 ### 測定（プロンプト長 1371/1373 トークン、gen=32、temperature 0）
@@ -1396,6 +1524,7 @@ decode が大きく落ちる（29.75 → 21.68）のに対し、Strata は 49.6 
 | decode | 破綻 | **21.7〜37.9 tok/s（文脈長依存）** |
 | OpenAI 互換 API | なし | `/health` + `/v1/chat/completions` 動作 |
 
+<a id="sec-37"></a>
 ## 37. 【改善】LNORD カーネルの warps/block を 4→8 に増やして decode が大幅改善
 
 ### 変更
@@ -1460,6 +1589,7 @@ prefill の 37%（moe.routed）が改善する見込み。
 この測定系を作り直さないと「改善した/していない」の判断を誤る（実際、前ラウンドの
 「+58%」も再現しない可能性がある）。まず測定系を固める。
 
+<a id="sec-38"></a>
 ## 38. 測定系を再構築し、両者の実力を測り直した
 
 ### 測定ハーネス（`bench3.ps1` / `b2.ps1`）
@@ -1499,6 +1629,7 @@ Strata 側の測定も条件依存が大きい（ウォーム状態・キャッ�
 2. Strata の decode（56.8）に対する 1.5 倍差を詰める。
 3. 測定は必ず「同一プロンプト・同一生成数・複数回の中央値」で行う。
 
+<a id="sec-39"></a>
 ## 39. 多様な長文での prefill 測定（再測定）— Strata 側が 12 倍変動することが判明
 
 ### プロンプトの作り直し
@@ -1542,6 +1673,7 @@ Strata 側の測定も条件依存が大きい（ウォーム状態・キャッ�
   比較するには Strata を多数回測定して分布を示す必要がある。
 - decode は Strata が 1.7 倍優位（こちらは比較的安定）。
 
+<a id="sec-40"></a>
 ## 40. 【判定】prefill は YASAKANI が Strata を 2.8 倍上回る（確定）
 
 ### Strata の prefill 分布（同一の多様テキスト 1371 トークン、10回反復）
@@ -1581,6 +1713,7 @@ Strata 側の測定も条件依存が大きい（ウォーム状態・キャッ�
 - decode の内訳（プロファイル済み）: moe 30% / gdn.qkvz 14% / HC_pre 12% / gdn.out+HC 8.6% /
   LM head 6.9% / カーネル間ギャップ 23%。
 
+<a id="sec-41"></a>
 ## 41. PDL マスクの効果はフェーズで逆（prefill は効く、decode は害）
 
 安定ハーネス（1371トークン、128生成、3回反復）で `YSKN_Q4_PDL_MASK=0` を検証。
@@ -1608,6 +1741,7 @@ Strata 側の測定も条件依存が大きい（ウォーム状態・キャッ�
 | prefill | **365〜376 tok/s** | 132 tok/s | **達成（2.8〜2.85倍）** |
 | decode | 37.6 tok/s | 64.1 tok/s | 未達（1.7倍差） |
 
+<a id="sec-42"></a>
 ## 42. フェーズ別 PDL マスクを実装 → decode が悪化したため無効化
 
 `prefill()` で mask=0、`decode_one()` で mask=63 に切り替える実装を追加して測定。
@@ -1635,6 +1769,7 @@ decode が未達指標である以上、prefill の +6% と引き換えにする
 3. gdn.qkvz 14% / HC_pre 12% / LM head 6.9%
 4. 占有度の更なる調整（UW=8 で +58% の実績あり。他カーネルも同様に確認）
 
+<a id="sec-43"></a>
 ## 43. HC カーネルの占有度を上げた結果と、decode の累積的な後退
 
 `k_dt_hc_down_inj_2k` (256,2)→(256,3)、`k_dt_hc_up_mix_2k` (128,4)→(128,6) に変更して測定。
@@ -1660,6 +1795,7 @@ decode が未達指標である以上、prefill の +6% と引き換えにする
 | prefill | **377.6** | 132 | **2.86倍（達成）** |
 | decode | 35.7 | 64.1 | 0.56倍（未達） |
 
+<a id="sec-44"></a>
 ## 44. launch_bounds の A/B（decode）— 差はノイズ範囲
 
 | 構成 | decode 中央値 | prefill 中央値 |
@@ -1686,6 +1822,7 @@ decode が未達指標である以上、prefill の +6% と引き換えにする
 
 launch_bounds のようなパラメータ調整の段階は終わり、**カーネル内部の再設計**が必要な領域に入っている。
 
+<a id="sec-45"></a>
 ## 45. 【DSH実用条件】API経由・実チャット形式での比較
 
 ご指摘を受け、測定を DSH の実用条件に近づけた。条件:
@@ -1721,6 +1858,7 @@ launch_bounds のようなパラメータ調整の段階は終わり、**カー�
 
 **目標「prefill・decode 両方で Strata を上回る」は未達。** decode が本質的な課題。
 
+<a id="sec-46"></a>
 ## 46. DFlash2 は現ビルドでも完全に有害（確定）
 
 MMA スタブ修正後も再検証（16GB v2、API経由、256生成）:
@@ -1731,6 +1869,7 @@ mode=dflash2  draft_n=1736  draft_n_accepted=3  decode=0.91 tok/s
 --no-draft 時の 37 tok/s に対して約 1/40。** DFlash2 は AMD 経路では実用にならない。
 → **`--no-draft` を必須**とする（既定で無効にすべき）。
 
+<a id="sec-47"></a>
 ## 47. フォーク・派生モデルの調査
 
 ### 分かったこと
@@ -1738,7 +1877,7 @@ mode=dflash2  draft_n=1736  draft_n_accepted=3  decode=0.91 tok/s
 2. **Qwen4-35B-A3B には llama.cpp / GGUF の公式導線がある**（unsloth の `UD-Q4_K_XL`）。
    llama.cpp は MTP 併用で RTX 4090 上 178 tok/s との報告。Ollama / vLLM FP8 も存在。
    → **LNORD を経由しない実行経路**であり、今回の律速（LNORD の LUT デコード）を根本的に回避できる。
-3. ただし当機には既に `C:\AI\qwen4\bin\vulkan-x64\llama-server.exe` があり、
+3. ただし当機には既に `<QWEN4_DIR>\bin\vulkan-x64\llama-server.exe` があり、
    過去測定では Vulkan の decode は 18.6〜22.5 tok/s（8K〜64K）と Strata の 64 より遅い。
    → GPU が違うため 4090 の数値は当てにならない。
 4. GitHub の `gfx1200` トピックに RDNA4/Vulkan・MoE residency・量子化を扱う Rust プロジェクトがある。
@@ -1749,17 +1888,18 @@ mode=dflash2  draft_n=1736  draft_n_accepted=3  decode=0.91 tok/s
   ROCm/HIP 版 llama.cpp のビルドが必要になる可能性がある。
 - これは「YASAKANI の最適化」ではなく**実行基盤の乗り換え**であり、目的関数が変わる。
 
+<a id="sec-48"></a>
 ## 48. 他モデル・他手法の棚卸し（カーネル再設計は中断）
 
 ### 当機に既にあったもの
-- **llama.cpp の ROCm ビルド**: `C:\AI\qwen4\bin\rocm-10.0-x64\llama-server.exe`（HIP バックエンド）
+- **llama.cpp の ROCm ビルド**: `<QWEN4_DIR>\bin\rocm-10.0-x64\llama-server.exe`（HIP バックエンド）
   - 他に Vulkan ビルドもあり（`vulkan-x64`）
 - **GGUF モデル群**:
   | サイズ | ファイル |
   |---|---|
   | 10.73 GB | `Qwen4-35B-A3B-engram-IQ4_NL.gguf`（engram テーブル。単体では読めず: split idx 1） |
   | 10.73 GB | `Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf`（分割の2/2） |
-  | 15.58 GB | `qwen4-35b-a3b-iq3xxs-trunk40.gguf`（**単一ファイル**、`C:\AI\qwen4\strata\`） |
+  | 15.58 GB | `qwen4-35b-a3b-iq3xxs-trunk40.gguf`（**単一ファイル**、`<QWEN4_DIR>\strata\`） |
   | 18.55 GB | `qwen4-35b-a3b-trunk40.gguf`（単一、同上） |
   | 19.11 GB | `UD-IQ4_XS-00001-of-00002` |
   | 22.47 GB | `qwen4-35b-a3b-q4kxl-trunk40.gguf`（単一、同上） |
@@ -1768,7 +1908,7 @@ mode=dflash2  draft_n=1736  draft_n_accepted=3  decode=0.91 tok/s
 - ollama は未導入。
 
 ### 重要な発見
-- `trunk40` GGUF が **`C:\AI\qwen4\strata\`** に置かれている。つまり **Strata 自身が GGUF 系の
+- `trunk40` GGUF が **`<QWEN4_DIR>\strata\`** に置かれている。つまり **Strata 自身が GGUF 系の
   モデル（iq3xxs / q4kxl / trunk40）を読み込んでいる可能性が高い**。
   Strata の高速性の源泉がここにあるなら、同じ GGUF を llama.cpp ROCm で動かせば
   YASAKANI(LNORD) を経由せずに同等以上の性能が期待できる。
@@ -1776,15 +1916,15 @@ mode=dflash2  draft_n=1736  draft_n_accepted=3  decode=0.91 tok/s
 
 ### 試行と結果
 - `engram-IQ4_NL.gguf` 単体 → 「illegal split file idx: 1、最初の分割で読め」で失敗（テーブル側）。
-- `iq3xxs-trunk40.gguf` → **パス違い**（`C:\AI\qwen4\models\` ではなく `C:\AI\qwen4\strata\`）で失敗。
+- `iq3xxs-trunk40.gguf` → **パス違い**（`<QWEN4_DIR>\models\` ではなく `<QWEN4_DIR>\strata\`）で失敗。
 - いずれも Strata は復帰済み・health OK。
 
 ### 次ラウンド
-正しいパス `C:\AI\qwen4\strata\qwen4-35b-a3b-iq3xxs-trunk40.gguf` で llama-server (ROCm) を起動し、
+正しいパス `<QWEN4_DIR>\strata\qwen4-35b-a3b-iq3xxs-trunk40.gguf` で llama-server (ROCm) を起動し、
 同一の DSH 風リクエストで prefill/decode/wall を測定して Strata・YASAKANI と3者比較する。
 
 ### 48.1 llama.cpp ROCm での trunk40 読み込み結果
-正しいパス `C:\AI\qwen4\strata\qwen4-35b-a3b-iq3xxs-trunk40.gguf` で起動:
+正しいパス `<QWEN4_DIR>\strata\qwen4-35b-a3b-iq3xxs-trunk40.gguf` で起動:
 ```
 E llama_model_load: error loading model: check_tensor_dims: tensor 'per_layer_token_embd.weight' not found
 ```
@@ -1805,7 +1945,7 @@ E llama_model_load: error loading model: check_tensor_dims: tensor 'per_layer_to
 1. llama.cpp が Qwen4 の engram/PLE をどう読む仕様かを確認
    （`--model-draft` 的な別ファイル指定、または分割命名の正規化）。
 2. それが難しければ trunk40 を使わず、`UD-Q4_K_XL` 等の完全な分割セット（00001+00002 が揃っている）で試す。
-   → `C:\AI\qwen4\lmstudio-pack\Qwen4-35B-A3B-GGUF\` に 00001/00002 が揃っている。
+   → `<QWEN4_DIR>\lmstudio-pack\Qwen4-35B-A3B-GGUF\` に 00001/00002 が揃っている。
 3. 起動できたら DSH 風条件で3者比較。
 
 ### 48.2 llama.cpp 側のファイル構成が判明（GGUF は「本体」と「PLE」が別ファイル）
